@@ -56,6 +56,11 @@ public class KeyboardHw
     /// <summary>Speed (0-4) and brightness (0-4) written together with the built-in mode.</summary>
     public int HwSpeed { get; set; } = 4;
     public int HwBrightness { get; set; } = 4;
+    /// <summary>Main colour of the built-in mode (first colour of its palette) and whether it cycles through the whole colour palette.</summary>
+    public string HwColor { get; set; } = "#FF0000";
+    public bool HwColourful { get; set; } = true;
+    /// <summary>true once the user picked a colour themselves; otherwise the keyboard's own colours are left alone.</summary>
+    public bool HwColorChosen { get; set; } = false;
     /// <summary>How fast the custom burst expands, 25-400 (%).</summary>
     public int BurstSpeedPercent { get; set; } = 100;
     /// <summary>How fast an animated background plays, 25-400 (%).</summary>
@@ -86,6 +91,8 @@ public class MouseHw
     public int PulseSpeedPercent { get; set; } = 100;
     /// <summary>How long the pulse stays at its peak (ms).</summary>
     public int PulseHoldMs { get; set; } = 60;
+    /// <summary>Speed of the mouse's own lighting effect, 0-5 (4 is the default). Applies to effect modes when you press Apply to mouse.</summary>
+    public int LightSpeed { get; set; } = 4;
     /// <summary>Zones = light every zone at once (symmetrical, from the Flicker music commands); Bar = the Wave level bar that sweeps left to right.</summary>
     public string PulseMode { get; set; } = "Zones";
     /// <summary>Both, A, B: which group of zones flashes (A = mask F0, B = mask 0F).</summary>
@@ -139,6 +146,10 @@ public class AppConfig
     public string ActiveProfile { get; set; } = "Default";
     /// <summary>Last keyboard hardware mode we wrote (0 = unknown / streaming was used since).</summary>
     public int LastKbMode { get; set; } = 0;
+    /// <summary>What was last written to the keyboard (mode|speed|brightness|colour); empty forces a rewrite.</summary>
+    public string LastKbSig { get; set; } = "";
+    /// <summary>The keyboard's own mode used while background mode is on.</summary>
+    public int EcoKbMode { get; set; } = 11;
     /// <summary>Index into HwLab.MouseVariants that was last written to the mouse (0 = Button Response).</summary>
     public int LastMouseVariant { get; set; } = 0;
     /// <summary>The first-run device window has been completed.</summary>

@@ -14,12 +14,14 @@ public static class Program
     public static void Main(string[] args)
     {
         if (args.Contains("--selftest")) { SelfTest.Run(); return; }
+        if (args.Contains("--mouse-restore")) { var res = MouseLive.RestoreNow(ConfigStore.Load().LastMouseVariant); Log.Write("mouse-restore: " + res); return; }
         using var mutex = new Mutex(true, "InputFX.SingleInstance.7c1f", out bool first);
         if (!first)
         {
             System.Windows.MessageBox.Show("InputFX is already running (look for the icon in the tray, bottom-right).", "InputFX");
             return;
         }
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { Log.Write("exit"); } catch { } };
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("unhandled: " + e.ExceptionObject);
         var app = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.DispatcherUnhandledException += (_, e) => { Log.Write("ui exception: " + e.Exception); e.Handled = true; };
@@ -76,9 +78,9 @@ public sealed class AppHost : IDisposable
         Engine.GameKeyFilter = Games.Key;
         Mouse.RestoreVariant = () => Config.LastMouseVariant;
         ApplyMouse(Engine.Active);
-        if (Config.EcoMode) { Config.LastKbMode = 0; }
+        if (Config.EcoMode) { Config.LastKbSig = ""; }
         Games.SaveScore = (name, score) => { if (!Config.HighScores.TryGetValue(name, out int best) || score > best) Config.HighScores[name] = score; };
-        Games.Stopped += () => { Lights.SetExternal(null); Config.LastKbMode = 0; ApplyKeyboard(Engine.Active); };
+        Games.Stopped += () => { Lights.SetExternal(null); Config.LastKbSig = ""; ApplyKeyboard(Engine.Active); };
         Engine.Pressed += OnInput;
         Engine.ProfileChanged += p =>
         {
@@ -100,7 +102,7 @@ public sealed class AppHost : IDisposable
         saveTimer.Tick += (_, _) => SaveIfChanged();
         saveTimer.Start();
 
-        if (Config.EcoMode) { startMinimized = true; Native.SetEfficiencyMode(true); saveTimer.Interval = TimeSpan.FromSeconds(6); }
+        if (Config.EcoMode) { tray.ShowBalloonTip(4000, "InputFX", "Background mode is ON, so effects and lights are paused. Right-click the tray icon to turn it off.", WinForms.ToolTipIcon.Warning); startMinimized = true; Native.SetEfficiencyMode(true); saveTimer.Interval = TimeSpan.FromSeconds(6); }
         if (!startMinimized) app.Dispatcher.BeginInvoke(ShowWindow, DispatcherPriority.ApplicationIdle);
         if (!Config.WizardDone) app.Dispatcher.BeginInvoke(ShowDevices, DispatcherPriority.ApplicationIdle);
     }
@@ -192,7 +194,7 @@ public sealed class AppHost : IDisposable
             Lights.Stop();
             Mouse.Enable(false);
             if (window != null) { window.ForceClose = true; window.Close(); window = null; }
-            Config.LastKbMode = 0;
+            Config.LastKbSig = "";
             ApplyKeyboard(Engine.Active); // hand the keyboard back to its own smooth built-in mode
             saveTimer.Interval = TimeSpan.FromSeconds(6);
             Native.SetEfficiencyMode(true);
@@ -202,7 +204,7 @@ public sealed class AppHost : IDisposable
         {
             Native.SetEfficiencyMode(false);
             saveTimer.Interval = TimeSpan.FromMilliseconds(800);
-            Config.LastKbMode = 0;
+            Config.LastKbSig = "";
             ApplyKeyboard(Engine.Active);
             ApplyMouse(Engine.Active);
             Fx.SetupSound(Engine.Active.Screen);
@@ -227,24 +229,25 @@ public sealed class AppHost : IDisposable
         if (k.UseHwMode || Config.EcoMode)
         {
             Lights.Configure(new KeyboardHw { Enabled = false });
-            if (Config.LastKbMode != KbKey(k) && !hwWriting) WriteKeyboardMode(k.HwMode, k.HwSpeed, k.HwBrightness);
+            int mode = Config.EcoMode ? Config.EcoKbMode : k.HwMode;
+            if (Config.LastKbSig != Sig(mode, k) && !hwWriting) WriteKeyboardMode(mode, k.HwSpeed, k.HwBrightness, k.HwColorChosen ? k.HwColor : null, k.HwColorChosen ? k.HwColourful : null);
         }
         else
         {
             Lights.Configure(k);
-            if (k.Enabled) Config.LastKbMode = 0; // streaming overrides the stored mode
+            if (k.Enabled) Config.LastKbSig = ""; // streaming overrides the stored mode
         }
     }
 
-    static int KbKey(KeyboardHw k) => k.HwMode * 100 + k.HwSpeed * 10 + k.HwBrightness;
+    static string Sig(int mode, KeyboardHw k) => $"{mode}|{k.HwSpeed}|{k.HwBrightness}|{(k.HwColorChosen ? k.HwColor + k.HwColourful : "-")}";
 
-    public async void WriteKeyboardMode(int mode, int speed = -1, int bright = -1)
+    public async void WriteKeyboardMode(int mode, int speed = -1, int bright = -1, string? color = null, bool? colourful = null)
     {
         if (System.Diagnostics.Process.GetProcessesByName("OemDrv").Length > 0) { Engine_Notice("Close the EXCALIBUR Software app first."); return; }
         hwWriting = true;
-        var msg = await Task.Run(() => HwLab.ApplyKeyboardMode(mode, Lights, speed, bright));
+        var msg = await Task.Run(() => HwLab.ApplyKeyboardMode(mode, Lights, speed, bright, color, colourful));
         hwWriting = false;
-        if (msg.Contains("written")) Config.LastKbMode = mode * 100 + (speed < 0 ? 4 : speed) * 10 + (bright < 0 ? 4 : bright);
+        if (msg.Contains("written")) { var kk = Engine.Active.Keyboard; Config.LastKbSig = Sig(mode, kk); }
         Engine_Notice(msg);
     }
 

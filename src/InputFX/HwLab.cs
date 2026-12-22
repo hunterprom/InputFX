@@ -20,7 +20,10 @@ public static class HwLab
     // ---------------- keyboard ----------------
     public static readonly byte[] BrightLevels = { 1, 5, 10, 15, 20 };
 
-    public static string ApplyKeyboardMode(int effectId, KeyboardLights lights, int speed = -1, int brightness = -1)
+    /// <summary>Effects that have a colour palette slot in the keyboard (the vendor lists none for 6, 14, 18-21).</summary>
+    public static bool HasColorSlot(int id) => id is >= 1 and <= 5 or >= 7 and <= 13 or >= 15 and <= 17;
+
+    public static string ApplyKeyboardMode(int effectId, KeyboardLights lights, int speed = -1, int brightness = -1, string? color = null, bool? colourful = null)
     {
         if (effectId is < 0 or > 21) return "Mode must be 0-21.";
         // stop our own streaming first so frames don't interleave with the config write
@@ -38,6 +41,17 @@ public static class HwLab
                 if (speed is >= 0 and <= 4) f04[65 + 2 * effectId] = (byte)((speed << 4) | (f04[65 + 2 * effectId] & 0x0F));
             }
             using var s = dev.Open();
+            // colour: 0A frame, slot = 8 + 21*id, first 3 bytes = main colour (the other 18 are the 6 palette colours)
+            if (color != null && HasColorSlot(effectId))
+            {
+                var f0a = Res("kb_cfg0a.bin");
+                var c = System.Windows.Media.ColorConverter.ConvertFromString(color) is System.Windows.Media.Color cc ? cc : System.Windows.Media.Colors.Red;
+                int o = 8 + 21 * effectId;
+                f0a[o] = c.R; f0a[o + 1] = c.G; f0a[o + 2] = c.B;
+                s.SetFeature(f0a);
+            }
+            if (colourful != null && HasColorSlot(effectId))
+                f04[65 + 2 * effectId] = (byte)((f04[65 + 2 * effectId] & 0xF0) | (colourful.Value ? 7 : 0));
             s.SetFeature(f84);
             s.SetFeature(f04);
             return $"Keyboard hardware mode {effectId} written.";
@@ -117,9 +131,12 @@ public static class HwLab
         return blk;
     }
 
-    public static Task<string> ApplyMouseVariant(int index, IProgress<int>? progress = null)
+    /// <summary>Writes a mouse lighting mode. speed (0-5) goes into the low 3 bits of byte 0x1C (seen in the mouse app: slider left = 0, right = 5). LED Off keeps its value.</summary>
+    public static Task<string> ApplyMouseVariant(int index, IProgress<int>? progress = null, int speed = -1)
     {
         var v = MouseVariants[index];
-        return ApplyMouse(new Dictionary<int, byte> { [0x1C] = v.Reg1C, [0x33] = v.Reg33 }, progress);
+        byte b1c = v.Reg1C;
+        if (speed is >= 0 and <= 5 && v.Name != "LED Off") b1c = (byte)((b1c & 0xF8) | speed);
+        return ApplyMouse(new Dictionary<int, byte> { [0x1C] = b1c, [0x33] = v.Reg33 }, progress);
     }
 }

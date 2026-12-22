@@ -163,11 +163,17 @@
                                 <ListBox x:Name="KbModeList" Height="250" SelectionChanged="KbModeList_Changed"/>
                                 <Grid Margin="0,10,0,0">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="90"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions><RowDefinition Height="30"/><RowDefinition Height="30"/></Grid.RowDefinitions>
+                                    <Grid.RowDefinitions><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="32"/></Grid.RowDefinitions>
                                     <TextBlock Text="Speed"/>
                                     <DockPanel Grid.Column="1"><TextBlock DockPanel.Dock="Right" Width="48" TextAlignment="Right" Text="{Binding Keyboard.HwSpeed}"/><Slider Minimum="0" Maximum="4" IsSnapToTickEnabled="True" TickFrequency="1" Value="{Binding Keyboard.HwSpeed}"/></DockPanel>
                                     <TextBlock Grid.Row="1" Text="Brightness"/>
                                     <DockPanel Grid.Row="1" Grid.Column="1"><TextBlock DockPanel.Dock="Right" Width="48" TextAlignment="Right" Text="{Binding Keyboard.HwBrightness}"/><Slider Minimum="0" Maximum="4" IsSnapToTickEnabled="True" TickFrequency="1" Value="{Binding Keyboard.HwBrightness}"/></DockPanel>
+                                    <TextBlock Grid.Row="2" Text="Color"/>
+                                    <DockPanel Grid.Row="2" Grid.Column="1">
+                                        <Button DockPanel.Dock="Left" Content="Pick color…" Click="PickHwColor_Click"/>
+                                        <Border DockPanel.Dock="Left" Width="22" Height="22" CornerRadius="4" BorderBrush="{StaticResource Line}" BorderThickness="1" Margin="0,0,10,0" Background="{Binding Keyboard.HwColor}"/>
+                                        <CheckBox Content="Cycle through the color palette" IsChecked="{Binding Keyboard.HwColourful}"/>
+                                    </DockPanel>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                                     <Button Style="{StaticResource Primary}" Content="Use this mode" Click="KbUseMode_Click"/>
@@ -202,9 +208,9 @@
                                     <TextBlock Grid.Row="1" Text="Background"/>
                                     <ComboBox x:Name="BgBox" Grid.Row="1" Grid.Column="1" DisplayMemberPath="Name" SelectedValuePath="Tag" SelectedValue="{Binding Keyboard.Base}"/>
                                     <TextBlock Grid.Row="2" Text="Background color"/>
-                                    <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Keyboard.BaseColor, UpdateSourceTrigger=PropertyChanged}"/>
+                                    <DockPanel Grid.Row="2" Grid.Column="1"><Button DockPanel.Dock="Right" Content="Pick…" Margin="8,0,0,0" Click="PickBaseColor_Click"/><TextBox Text="{Binding Keyboard.BaseColor, UpdateSourceTrigger=PropertyChanged}"/></DockPanel>
                                     <TextBlock Grid.Row="3" Text="Burst color"/>
-                                    <DockPanel Grid.Row="3" Grid.Column="1"><CheckBox DockPanel.Dock="Right" Content="Random" Margin="8,0,0,0" IsChecked="{Binding Keyboard.RainbowBurst}"/><TextBox Text="{Binding Keyboard.BurstColor, UpdateSourceTrigger=PropertyChanged}"/></DockPanel>
+                                    <DockPanel Grid.Row="3" Grid.Column="1"><Button DockPanel.Dock="Right" Content="Pick…" Margin="8,0,0,0" Click="PickBurstColor_Click"/><CheckBox DockPanel.Dock="Right" Content="Random" Margin="8,0,0,0" IsChecked="{Binding Keyboard.RainbowBurst}"/><TextBox Text="{Binding Keyboard.BurstColor, UpdateSourceTrigger=PropertyChanged}"/></DockPanel>
                                     <TextBlock Grid.Row="4" Text="Brightness"/>
                                     <DockPanel Grid.Row="4" Grid.Column="1"><TextBlock DockPanel.Dock="Right" Width="48" TextAlignment="Right" Text="{Binding Keyboard.Brightness, StringFormat={}{0}%}"/><Slider Minimum="5" Maximum="100" Value="{Binding Keyboard.Brightness}"/></DockPanel>
                                     <TextBlock Grid.Row="5" Text="Distance (keys)"/>
@@ -263,13 +269,15 @@
                                     <ComboBox x:Name="MouseVarBox" Width="200" Margin="0,0,8,0"/>
                                     <Button Content="Apply to mouse" Click="MouseVar_Click"/>
                                 </StackPanel>
+                                <DockPanel Margin="0,8,0,0"><TextBlock DockPanel.Dock="Left" Width="110" Text="Effect speed"/><TextBlock DockPanel.Dock="Right" Width="30" TextAlignment="Right" Text="{Binding Mouse.LightSpeed}"/><Slider Minimum="0" Maximum="5" IsSnapToTickEnabled="True" TickFrequency="1" Value="{Binding Mouse.LightSpeed}"/></DockPanel>
+                                <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,0" Text="0 = slowest, 5 = fastest. Applies to the mouse's own effect modes when you press Apply to mouse."/>
                                 <ProgressBar x:Name="MouseProg" Height="6" Margin="0,8,8,0" Minimum="0" Maximum="100"/>
                                 <TextBlock x:Name="MouseNote" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
                                 <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
                                     <StackPanel>
                                         <TextBlock Text="Click explosion and music on the mouse" FontWeight="SemiBold"/>
                                         <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6" Text="Pulses the mouse's lights on every click using the same fast command its Music-lighting feature uses, so it is not a slow save. The color comes from the mouse's own music animation. If the mouse stays in an odd mode afterwards, press Apply to mouse above to put it back."/>
-                                        <CheckBox Content="Pulse the mouse lights when I click" IsChecked="{Binding Mouse.ClickPulse}"/>
+                                        <CheckBox Content="Pulse the mouse lights when I click (experimental)" IsChecked="{Binding Mouse.ClickPulse}"/>
                                         <CheckBox Content="Mouse lights follow the music" IsChecked="{Binding Mouse.AudioReactive}"/>
                                         <Grid Margin="0,8,0,0">
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="100"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -306,6 +314,7 @@
                                         <TextBlock x:Name="MouseLiveStatus" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
                                         <WrapPanel Margin="0,6,0,0">
                                             <Button Margin="0,0,8,6" Content="Test pulse (4 times)" Click="MousePulseTest_Click"/>
+                                            <Button Margin="0,0,8,6" Content="Repair mouse buttons" Click="MouseRepair_Click" ToolTip="Re-writes the mouse settings from the saved profile. Use it if the mouse buttons stop clicking after live lighting."/>
                                         </WrapPanel>
                                     </StackPanel>
                                 </Border>
@@ -505,6 +514,13 @@
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <CheckBox x:Name="StartupBox" Content="Start InputFX when I sign in to Windows" Checked="Startup_Changed" Unchecked="Startup_Changed"/>
+                            <Border x:Name="EcoCard" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="Keyboard lighting in background mode" FontWeight="SemiBold"/>
+                                    <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6" Text="When background mode is on, the keyboard goes back to one of its own built-in animations (no streaming, nothing running on the PC). Speed, brightness and color come from the built-in mode settings in the lights tab."/>
+                                    <ComboBox x:Name="EcoModeBox" Width="320" HorizontalAlignment="Left" DisplayMemberPath="Title" SelectedValuePath="Id" SelectedValue="{Binding EcoKbMode}"/>
+                                </StackPanel>
+                            </Border>
                             <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                                 <Button Content="Open settings folder" Click="OpenFolder_Click"/>
                                 <Button Content="Open log" Click="OpenLog_Click"/>

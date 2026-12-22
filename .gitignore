@@ -12,3 +12,6 @@ captures/
 *.pcapng
 tools/*
 !tools/pcap_dump.py
+
+# Local marketing assets (large video files)
+marketing/

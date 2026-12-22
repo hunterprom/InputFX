@@ -33,6 +33,7 @@ public partial class MainWindow : Window
         GameList.SelectionChanged += (_, _) => { if (GameList.SelectedItem is Game gm) GameHelp.Text = gm.Help; };
         GameList.SelectedIndex = 0;
         GameScreen.Runner = host.Games;
+        EcoModeBox.ItemsSource = KbModes.All;
         PulseStyleBox.ItemsSource = MouseLive.ZoneStyles.Select(x => new { x.Tag, x.Name }).ToList();
         MouseVarBox.ItemsSource = HwLab.MouseVariants.Select(v => v.Note.Length > 0 ? $"{v.Name}  ({v.Note})" : v.Name).ToList();
         MouseVarBox.SelectedIndex = 0;
@@ -62,7 +63,7 @@ public partial class MainWindow : Window
             Tabs.DataContext = Current;
             RemapGrid.ItemsSource = null;
             RemapGrid.ItemsSource = Current.Remaps;
-            CrossCard.DataContext = Config; AlertCard.DataContext = Config;
+            CrossCard.DataContext = Config; AlertCard.DataContext = Config; EcoCard.DataContext = Config;
             AutoGrid.ItemsSource = null;
             AutoGrid.ItemsSource = Current.AutoTools;
             ExtraGamesBox.Text = string.Join(Environment.NewLine, Config.ExtraGameApps);
@@ -221,7 +222,7 @@ public partial class MainWindow : Window
     void TestKb_Click(object s, RoutedEventArgs e)
     {
         var k = Clone(Current.Keyboard); k.Enabled = true; k.UseHwMode = false;
-        host.Config.LastKbMode = 0;
+        host.Config.LastKbSig = "";
         host.Lights.Configure(k);
         var keys = new[] { 0x47, 0x54, 0x4A, 0x20, 0x31, 0x0D };
         int i = 0;
@@ -237,7 +238,7 @@ public partial class MainWindow : Window
     void LedTest_Click(object s, RoutedEventArgs e)
     {
         var k = Clone(Current.Keyboard); k.Enabled = true; k.Style = "Key"; k.DurationMs = 1100; k.RainbowBurst = false; k.BurstColor = "#FFFFFF"; k.Base = "Dim"; k.UseHwMode = false;
-        host.Config.LastKbMode = 0;
+        host.Config.LastKbSig = "";
         host.Lights.Configure(k);
         var keys = new[] { 0x1B, 0x31, 0x51, 0x41, 0x5A, 0x20, 0x0D, 0x27 };
         var names = new[] { "Esc", "1", "Q", "A", "Z", "Space", "Enter", "Right arrow" };
@@ -306,7 +307,8 @@ public partial class MainWindow : Window
         UseStreamBox.IsChecked = false;
         host.Lights.Configure(new KeyboardHw { Enabled = false });
         LabStatus.Text = $"Writing mode {m.Id} ({m.Name}) to the keyboard…";
-        host.WriteKeyboardMode(m.Id, Current.Keyboard.HwSpeed, Current.Keyboard.HwBrightness);
+        var kb = Current.Keyboard;
+        host.WriteKeyboardMode(m.Id, kb.HwSpeed, kb.HwBrightness, kb.HwColorChosen ? kb.HwColor : null, kb.HwColorChosen ? kb.HwColourful : null);
     }
 
     async void KbRestore_Click(object s, RoutedEventArgs e)
@@ -332,7 +334,7 @@ public partial class MainWindow : Window
         LabStatus.Text = "Writing to the mouse… don't unplug it.";
         MouseProg.Value = 0;
         var prog = new Progress<int>(v => MouseProg.Value = v);
-        var res = await HwLab.ApplyMouseVariant(idx, prog);
+        var res = await HwLab.ApplyMouseVariant(idx, prog, Current.Mouse.LightSpeed);
         if (res.Contains("written")) Config.LastMouseVariant = idx;
         LabStatus.Text = res;
     }
@@ -457,6 +459,37 @@ public partial class MainWindow : Window
     void ResetGarden_Click(object s, RoutedEventArgs e)
     {
         if (MessageBox.Show(this, "Start a fresh garden?", "InputFX", MessageBoxButton.YesNo) == MessageBoxResult.Yes) Array.Clear(Garden.Instance.Growth);
+    }
+
+    async void MouseRepair_Click(object s, RoutedEventArgs e)
+    {
+        if (VendorAppRunning(out var w) && w == "Gaming Mouse 3.0") { MouseNote.Text = "Close the Gaming Mouse app first."; return; }
+        if (MessageBox.Show(this, "Re-write the mouse settings (about 5 seconds)?\n\nUse this if the mouse buttons stopped clicking. It does the same as pressing Apply in the mouse's own app.", "InputFX", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        host.Mouse.Enable(false);
+        MouseProg.Value = 0;
+        MouseNote.Text = "Writing to the mouse… don't unplug it.";
+        var prog = new Progress<int>(v => MouseProg.Value = v);
+        MouseNote.Text = await HwLab.ApplyMouseVariant(Config.LastMouseVariant, prog, Current.Mouse.LightSpeed);
+        host.ApplyMouseNow();
+    }
+
+    /// <summary>Opens the Windows colour dialog and returns "#RRGGBB", or null if cancelled.</summary>
+    string? PickHex(string? current)
+    {
+        var c = Col.Parse(current, System.Windows.Media.Color.FromRgb(255, 106, 0));
+        using var dlg = new System.Windows.Forms.ColorDialog { Color = System.Drawing.Color.FromArgb(c.R, c.G, c.B), FullOpen = true };
+        if (dlg.ShowDialog() != System.Windows.Forms.DialogResult.OK) return null;
+        return $"#{dlg.Color.R:X2}{dlg.Color.G:X2}{dlg.Color.B:X2}";
+    }
+
+    void PickBaseColor_Click(object s, RoutedEventArgs e) { var h = PickHex(Current.Keyboard.BaseColor); if (h == null) return; Current.Keyboard.BaseColor = h; Tabs.DataContext = null; Tabs.DataContext = Current; }
+    void PickBurstColor_Click(object s, RoutedEventArgs e) { var h = PickHex(Current.Keyboard.BurstColor); if (h == null) return; Current.Keyboard.BurstColor = h; Current.Keyboard.RainbowBurst = false; Current.Keyboard.BurstColorMode = "Fixed"; Tabs.DataContext = null; Tabs.DataContext = Current; }
+    void PickHwColor_Click(object s, RoutedEventArgs e)
+    {
+        var h = PickHex(Current.Keyboard.HwColor); if (h == null) return;
+        Current.Keyboard.HwColor = h; Current.Keyboard.HwColorChosen = true;
+        Tabs.DataContext = null; Tabs.DataContext = Current;
+        LabStatus.Text = "Color chosen. Press Use this mode to write it into the keyboard.";
     }
 
     void Devices_Click(object s, RoutedEventArgs e) => host.ShowDevices();

@@ -148,7 +148,7 @@ public sealed class DeviceWizard : Window
             return f;
         });
         var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3.2) };
-        timer.Tick += (_, _) => { timer.Stop(); host.Lights.SetExternal(null); host.Config.LastKbMode = 0; host.ApplyKeyboardNow(); status.Text = "Keyboard test finished. If nothing lit up, close the vendor app and try again."; };
+        timer.Tick += (_, _) => { timer.Stop(); host.Lights.SetExternal(null); host.Config.LastKbSig = ""; host.ApplyKeyboardNow(); status.Text = "Keyboard test finished. If nothing lit up, close the vendor app and try again."; };
         timer.Start();
     }
 

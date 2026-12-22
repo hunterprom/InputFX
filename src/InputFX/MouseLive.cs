@@ -233,5 +233,19 @@ public sealed class MouseLive : IDisposable
         catch (Exception e) { return "Failed: " + e.Message; }
     }
 
+    /// <summary>Puts the mouse's lighting block back after live mode was left on (for example when InputFX was force-closed). Runs with: InputFX.exe --mouse-restore</summary>
+    public static string RestoreNow(int variant)
+    {
+        try
+        {
+            var dev = HwLab.FindMouse();
+            if (dev == null) return "Mouse not found.";
+            using var s = dev.Open();
+            ExitLive(s, variant);
+            return "Mouse lighting restored.";
+        }
+        catch (Exception e) { return "Failed: " + e.Message; }
+    }
+
     public void Dispose() => Enable(false);
 }
