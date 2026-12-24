@@ -440,7 +440,7 @@ public sealed class AppHost : IDisposable
     {
         try
         {
-            using var k = Registry.CurrentUser.OpenSubKey(RunKey, true)!;
+            using var k = Registry.CurrentUser.CreateSubKey(RunKey); // a new Windows account may not have it yet
             if (on) k.SetValue("InputFX", $"\"{Environment.ProcessPath}\" --minimized");
             else k.DeleteValue("InputFX", false);
             Config.StartWithWindows = on;

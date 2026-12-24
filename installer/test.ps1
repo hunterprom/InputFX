@@ -54,6 +54,7 @@ Start-Sleep 4; Shot '2-first-start'
 Must ((Alive).Count -eq 1 -and (Alive)[0].Responding) 'it keeps running and answers'
 $first = (Alive)[0].Id
 
+if (-not (Test-Path $runKey)) { New-Item $runKey -Force | Out-Null } # a clean Windows has none
 New-ItemProperty $runKey -Name InputFX -Value '"C:\old place\InputFX.exe" --minimized' -Force | Out-Null
 Must ((Run $Setup '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$out\update.log") -eq 0) 'updates while InputFX is open'
 Must (-not (Get-Process -Id $first -ErrorAction SilentlyContinue)) 'the open one was closed first'
