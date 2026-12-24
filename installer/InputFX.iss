@@ -126,9 +126,9 @@ procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Command, Settings: String;
 begin
-  if Step <> usPostUninstall then Exit;
-  if RegQueryStringValue(HKEY_CURRENT_USER, RunKey, 'InputFX', Command) and (Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Command)) > 0) then
+  if (Step = usUninstall) and RegQueryStringValue(HKEY_CURRENT_USER, RunKey, 'InputFX', Command) and (Pos(Lowercase(ExpandConstant('{app}\')), Lowercase(Command)) > 0) then
     RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'InputFX');
+  if Step <> usPostUninstall then Exit;
   Settings := ExpandConstant('{userappdata}\InputFX');
   if DirExists(Settings) then
     if SuppressibleMsgBox('Also delete your InputFX settings, profiles and macros?' + #13#10#13#10 +

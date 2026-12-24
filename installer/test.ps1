@@ -65,8 +65,10 @@ Start-Process $desktop
 WaitFor { (Alive).Count -eq 1 -and (Alive)[0].MainWindowHandle -ne 0 } 'it opens again after the update'
 $null = Run "$app\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
 WaitFor { -not (Test-Path $exe) -and -not (Test-Path $desktop) -and -not (Test-Path $menu) } 'uninstalling removes the app and its icons'
+WaitFor { -not (Get-Process '_unins*', 'unins000' -ErrorAction SilentlyContinue) } 'the uninstaller finishes'
 Must ((Alive).Count -eq 0) 'nothing keeps running'
-Must ($null -eq (Get-ItemProperty $runKey).InputFX) 'it no longer starts with Windows'
+Write-Host "start with Windows: $((Get-Item $runKey).GetValue('InputFX'))"
+Must ($null -eq (Get-Item $runKey).GetValue('InputFX')) 'it no longer starts with Windows'
 Must (Test-Path "$settings\config.json") 'settings are kept unless asked otherwise'
 if (Test-Path $app) { Write-Host 'left behind:'; Get-ChildItem $app -Recurse | Select-Object -First 20 | Out-String | Write-Host }
 Get-Content "$settings\inputfx.log" -Tail 30
