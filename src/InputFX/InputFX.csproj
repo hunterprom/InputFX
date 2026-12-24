@@ -12,7 +12,10 @@
     <ApplicationIcon>Assets\InputFX.ico</ApplicationIcon>
     <AssemblyName>InputFX</AssemblyName>
     <RootNamespace>InputFX</RootNamespace>
-    <Version>1.1.2</Version>
+    <Version>1.2.0</Version>
+    <Product>InputFX</Product>
+    <Company>InputFX</Company>
+    <Description>InputFX</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>CS8618;CS8600;CS8602;CS8604;CS0649;CA1416;WFO1000</NoWarn>
   </PropertyGroup>

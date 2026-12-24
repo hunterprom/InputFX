@@ -30,12 +30,16 @@ public static class Program
         var app = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.DispatcherUnhandledException += (_, e) => { Log.Write("ui exception: " + e.Exception); e.Handled = true; };
         var host = new AppHost(app, args.Contains("--minimized"));
+        // the installer and the uninstaller set this event, so that InputFX closes the normal way and its files are free
+        using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, "InputFX.Quit.7c1f");
+        var quitWaiter = ThreadPool.RegisterWaitForSingleObject(quit, (_, _) => app.Dispatcher.BeginInvoke(host.Quit), null, Timeout.Infinite, true);
         var waiter = ThreadPool.RegisterWaitForSingleObject(show, (_, _) => app.Dispatcher.BeginInvoke(host.ShowWindow), null, Timeout.Infinite, false);
         app.SessionEnding += (_, _) => { ConfigStore.Save(host.Config); HwLab.WaitForSave(); };
         int ti = Array.IndexOf(args, "--tab");
         if (ti >= 0 && ti + 1 < args.Length && int.TryParse(args[ti + 1], out int tab)) app.Dispatcher.BeginInvoke(() => { host.ShowWindow(); host.SelectTab(tab); }, DispatcherPriority.ApplicationIdle);
         app.Run();
         waiter.Unregister(null);
+        quitWaiter.Unregister(null);
         host.Dispose();
         HwLab.WaitForSave();
     }
@@ -416,7 +420,7 @@ public sealed class AppHost : IDisposable
         m.Items.Add("Quit InputFX", null, (_, _) => Quit());
     }
 
-    async void Quit()
+    internal async void Quit()
     {
         ConfigStore.Save(Config);
         if (HwLab.Saving) { tray.ShowBalloonTip(3000, "InputFX", "Finishing the save into your device, then closing.", WinForms.ToolTipIcon.Info); while (HwLab.Saving) await Task.Delay(100); }

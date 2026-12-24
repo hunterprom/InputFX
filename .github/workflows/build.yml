@@ -1,5 +1,7 @@
 name: Build
 
+# Every push: build, check, make the installer and try it on this clean Windows machine.
+# A version tag (v1.2.0) also publishes the result as a GitHub release.
 on:
   push:
   pull_request:
@@ -10,7 +12,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -18,23 +23,67 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Build
-        run: dotnet build src/InputFX/InputFX.csproj -c Release
-
-      - name: Self-test
+      - name: Version
+        id: version
         shell: pwsh
         run: |
-          $p = Start-Process src/InputFX/bin/Release/net10.0-windows/InputFX.exe -ArgumentList '--selftest' -PassThru -Wait
-          $report = Join-Path $env:APPDATA 'InputFX\selftest.txt'
-          Get-Content $report
-          if ($p.ExitCode -ne 0) { throw "selftest exited with $($p.ExitCode)" }
-          if (Select-String -Path $report -Pattern 'FAILED' -Quiet) { throw 'selftest reported a failure' }
-          if (-not (Select-String -Path $report -Pattern 'kb template frame ok' -Quiet)) { throw 'selftest did not finish' }
+          $v = ([xml](Get-Content src/InputFX/InputFX.csproj)).Project.PropertyGroup.Version | Where-Object { $_ }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF -ne "refs/tags/v$v") { throw "Tag $env:GITHUB_REF does not match version $v in InputFX.csproj" }
+          "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Publish (framework-dependent)
-        run: dotnet publish src/InputFX/InputFX.csproj -c Release -o publish --self-contained false
+      - name: Publish (everything included, no .NET needed)
+        shell: pwsh
+        run: |
+          dotnet publish src/InputFX/InputFX.csproj -c Release -r win-x64 --self-contained true -o publish/app
+          if ($LASTEXITCODE) { exit 1 }
+          dotnet publish src/InputFX/InputFX.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish/portable
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DSource=$pwd\publish\app" "/O$pwd\out" installer\InputFX.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item LICENSE publish/portable/LICENSE.txt
+          Copy-Item docs/THIRD-PARTY.txt publish/portable/
+          Compress-Archive publish/portable/* out/InputFX-Portable.zip
+          Get-ChildItem out | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
+
+      - name: Try the installer
+        shell: pwsh
+        run: ./installer/test.ps1 -Setup out/InputFX-Setup.exe -Portable publish/portable/InputFX.exe -Version ${{ steps.version.outputs.version }}
 
       - uses: actions/upload-artifact@v4
         with:
           name: InputFX
-          path: publish/
+          path: out/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer-test
+          path: test/
+          if-no-files-found: ignore
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: InputFX
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp docs/release-notes.md notes.md
+          printf '\n<details><summary>SHA-256 checksums</summary>\n\n```\n%s\n```\n\n</details>\n' "$(cd out && sha256sum *)" >> notes.md
+          gh release create "$GITHUB_REF_NAME" out/InputFX-Setup.exe out/InputFX-Portable.zip --verify-tag --title "InputFX ${{ needs.build.outputs.version }}" --notes-file notes.md
