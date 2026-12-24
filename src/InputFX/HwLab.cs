@@ -17,21 +17,29 @@ public static class HwLab
         using var ms = new MemoryStream(); s.CopyTo(ms); return ms.ToArray();
     }
 
+    /// <summary>Only one thing talks to the mouse at a time: live lighting or a full save.</summary>
+    public static readonly SemaphoreSlim MouseGate = new(1, 1);
+    /// <summary>A save into a device's memory is running; InputFX must not quit now.</summary>
+    public static bool Saving => saving > 0;
+    static int saving;
+    /// <summary>Held around each keyboard transfer, so live colours never land in the middle of a mode save.</summary>
+    public static readonly object KeyboardGate = new();
+    /// <summary>Blocks until a running save is complete (at most 20 seconds).</summary>
+    public static void WaitForSave() { for (int i = 0; i < 200 && Saving; i++) Thread.Sleep(100); }
+
     // ---------------- keyboard ----------------
     public static readonly byte[] BrightLevels = { 1, 5, 10, 15, 20 };
 
     /// <summary>Effects that have a colour palette slot in the keyboard (the vendor lists none for 6, 14, 18-21).</summary>
     public static bool HasColorSlot(int id) => id is >= 1 and <= 5 or >= 7 and <= 13 or >= 15 and <= 17;
 
-    public static string ApplyKeyboardMode(int effectId, KeyboardLights lights, int speed = -1, int brightness = -1, string? color = null, bool? colourful = null)
+    public static string ApplyKeyboardMode(int effectId, int speed = -1, int brightness = -1, string? color = null, bool? colourful = null)
     {
         if (effectId is < 0 or > 21) return "Mode must be 0-21.";
-        // stop our own streaming first so frames don't interleave with the config write
-        lights.Stop();
         try
         {
-            var dev = DeviceList.Local.GetHidDevices().FirstOrDefault(d => d.VendorID == 0x258A && d.ProductID is 0x019D or 0x0150 && d.GetMaxFeatureReportLength() == 520);
-            if (dev == null) return "Keyboard not found.";
+            var devs = KeyboardLights.FindDevices();
+            if (devs.Count == 0) return "Keyboard not found.";
             var f84 = Res("kb_cfg84.bin"); var f04 = Res("kb_cfg04.bin");
             f04[18] = (byte)effectId;
             // per-effect slot: byte 64+2*id = brightness level (1/5/10/15/20), byte 65+2*id = speed (high nibble 0-4) | colour flags (low nibble)
@@ -40,26 +48,41 @@ public static class HwLab
                 if (brightness is >= 0 and <= 4) f04[64 + 2 * effectId] = BrightLevels[brightness];
                 if (speed is >= 0 and <= 4) f04[65 + 2 * effectId] = (byte)((speed << 4) | (f04[65 + 2 * effectId] & 0x0F));
             }
-            using var s = dev.Open();
+            byte[]? f0a = null;
             // colour: 0A frame, slot = 8 + 21*id, first 3 bytes = main colour (the other 18 are the 6 palette colours)
             if (color != null && HasColorSlot(effectId))
             {
-                var f0a = Res("kb_cfg0a.bin");
+                f0a = Res("kb_cfg0a.bin");
                 var c = System.Windows.Media.ColorConverter.ConvertFromString(color) is System.Windows.Media.Color cc ? cc : System.Windows.Media.Colors.Red;
                 int o = 8 + 21 * effectId;
                 f0a[o] = c.R; f0a[o + 1] = c.G; f0a[o + 2] = c.B;
-                s.SetFeature(f0a);
             }
             if (colourful != null && HasColorSlot(effectId))
                 f04[65 + 2 * effectId] = (byte)((f04[65 + 2 * effectId] & 0xF0) | (colourful.Value ? 7 : 0));
-            s.SetFeature(f84);
-            s.SetFeature(f04);
-            return $"Keyboard hardware mode {effectId} written.";
+            Exception? last = null;
+            Interlocked.Increment(ref saving);
+            try
+            {
+                // the cable first; when that one does not answer, the wireless dongle
+                foreach (var dev in devs)
+                    try
+                    {
+                        using var s = dev.Open();
+                        lock (KeyboardGate)
+                        {
+                            if (f0a != null) s.SetFeature(f0a);
+                            s.SetFeature(f84);
+                            s.SetFeature(f04);
+                        }
+                        return $"Keyboard hardware mode {effectId} written.";
+                    }
+                    catch (Exception e) { last = e; Log.Write($"kb mode {dev.ProductID:X4}: {e.Message}"); }
+            }
+            finally { Interlocked.Decrement(ref saving); }
+            return "Failed: " + last?.Message;
         }
         catch (Exception e) { Log.Write("kb mode: " + e.Message); return "Failed: " + e.Message; }
     }
-
-    public static string RestoreKeyboard(KeyboardLights lights) => ApplyKeyboardMode(0x0B, lights);
 
     // ---------------- mouse ----------------
     public static HidDevice? FindMouse() =>
@@ -70,30 +93,47 @@ public static class HwLab
     {
         return await Task.Run(() =>
         {
+            if (!MouseGate.Wait(6000)) return "Failed: the mouse is busy. Try again in a moment.";
+            Interlocked.Increment(ref saving);
             try
             {
-                var dev = FindMouse();
-                if (dev == null) return "Mouse not found.";
-                var all = Res("mouse_replay.bin");
-                using var s = dev.Open();
-                int total = all.Length / 8;
-                for (int i = 0; i < total; i++)
-                {
-                    var f = new byte[8];
-                    Array.Copy(all, i * 8, f, 0, 8);
-                    if (f[2] == 3)
+                // the save is one long list of absolute writes, so after a hiccup it is safe (and needed) to run it again from the start
+                string problem = ""; int at = 0;
+                for (int attempt = 1; attempt <= 3; attempt++)
+                    try
                     {
-                        int addr = (f[4] | f[5] << 8) + f[3];
-                        if (patches.TryGetValue(addr, out var v)) f[6] = v;
+                        var dev = FindMouse();
+                        if (dev == null) { problem = "Mouse not found."; if (attempt == 1) return problem; Thread.Sleep(1500); continue; }
+                        using var s = dev.Open();
+                        var frames = MouseFrames(patches);
+                        for (int i = 0; i < frames.Count; i++)
+                        {
+                            at = i;
+                            s.SetFeature(frames[i]);
+                            if (i % 40 == 0) progress?.Report(i * 100 / frames.Count);
+                        }
+                        progress?.Report(100);
+                        return "Mouse configuration written.";
                     }
-                    s.SetFeature(f);
-                    if (i % 40 == 0) progress?.Report(i * 100 / total);
-                }
-                progress?.Report(100);
-                return "Mouse configuration written.";
+                    catch (Exception e) { problem = e.Message; Log.Write($"mouse write, try {attempt}, frame {at}: {e.Message}"); Thread.Sleep(700); }
+                return "Failed: " + problem + " The mouse settings may be incomplete. Plug the mouse in directly and press Repair mouse buttons.";
             }
-            catch (Exception e) { Log.Write("mouse write: " + e.Message); return "Failed: " + e.Message; }
+            finally { Interlocked.Decrement(ref saving); MouseGate.Release(); }
         });
+    }
+
+    /// <summary>The captured save with the given (address, value) patches applied.</summary>
+    public static List<byte[]> MouseFrames(IReadOnlyDictionary<int, byte> patches)
+    {
+        var all = Res("mouse_replay.bin");
+        var res = new List<byte[]>(all.Length / 8);
+        for (int i = 0; i + 8 <= all.Length; i += 8)
+        {
+            var f = all[i..(i + 8)];
+            if (f[2] == 3 && patches.TryGetValue((f[4] | f[5] << 8) + f[3], out var v)) f[6] = v;
+            res.Add(f);
+        }
+        return res;
     }
 
     // Exact modes of the Gaming Mouse app's Backlight list. Captured by applying each one and diffing the mouse's memory:

@@ -61,7 +61,8 @@ public sealed class AudioFrame
 {
     public double[] Bands = new double[19];
     public double Level, Bass;
-    public bool Beat;
+    /// <summary>Number of beats heard so far. Compare with the last value you saw, so several readers never steal beats from each other.</summary>
+    public int Beats;
 }
 
 public static class KbCompose

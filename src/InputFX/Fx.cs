@@ -78,22 +78,26 @@ sealed class BurstState
     public string Style = "Explosion";
     public double FlashR = 1, FlashG = .9, FlashB = .6;
     public double Hue;
+    /// <summary>Middle of the burst, in pixels from the top left of its screen.</summary>
+    public double Cx, Cy;
 }
 
 // ======================================================================= overlay window
+/// <summary>
+/// One see-through window per screen that shows every burst on it. The graphics card draws it and Windows blends it in directly;
+/// a normal WPF transparent window would be copied through main memory for every picture, which is slow at this size.
+/// </summary>
 sealed class OverlayWindow : Window
 {
     readonly FxVisual visual = new();
     IntPtr hwnd;
-    int cx, cy, sizePx;
-    public bool Active { get; private set; }
-    public DateTime StartedAt { get; private set; }
-    BurstState? burst;
+    System.Drawing.Rectangle area;
+    double idleSince = -1;
+    public bool Busy => visual.Bursts.Count > 0;
 
     public OverlayWindow()
     {
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
         Background = Brushes.Transparent;
         ShowInTaskbar = false;
         ShowActivated = false;
@@ -101,82 +105,130 @@ sealed class OverlayWindow : Window
         Focusable = false;
         ResizeMode = ResizeMode.NoResize;
         IsHitTestVisible = false;
+        WindowStartupLocation = WindowStartupLocation.Manual;
         Left = -32000; Top = -32000; Width = 10; Height = 10;
         Content = visual;
         SourceInitialized += (_, _) =>
         {
             hwnd = new WindowInteropHelper(this).Handle;
-            var ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
-            ex |= WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-            SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
+            var src = HwndSource.FromHwnd(hwnd)!;
+            src.CompositionTarget!.BackgroundColor = Colors.Transparent;
+            var all = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            DwmExtendFrameIntoClientArea(hwnd, ref all);
+            src.AddHook(KeepOut);
+            ClickThrough();
         };
     }
 
-    public void EnsureCreated()
+    const long Through = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+
+    void ClickThrough()
     {
-        if (hwnd == IntPtr.Zero) { Show(); Hide(); }
+        long ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        if ((ex & Through) != Through) SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex | Through));
+        SetLayeredWindowAttributes(hwnd, 0, 255, 2);
     }
 
-    public void Begin(BurstState b, int centerX, int centerY, int sidePx)
+    /// <summary>WPF writes its own window styles again when the window is shown. Clicks must pass through this window at all times, so every change keeps the flags.</summary>
+    IntPtr KeepOut(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
     {
-        EnsureCreated();
-        burst = b; cx = centerX; cy = centerY; sizePx = sidePx;
-        visual.Burst = b;
-        Active = true; StartedAt = DateTime.UtcNow;
-        if (!IsVisible) Show();
+        const int WM_STYLECHANGING = 0x7C, WM_NCHITTEST = 0x84;
+        if (msg == WM_STYLECHANGING && w.ToInt64() == GWL_EXSTYLE)
+        {
+            int style = System.Runtime.InteropServices.Marshal.ReadInt32(l, 4); // STYLESTRUCT.styleNew
+            System.Runtime.InteropServices.Marshal.WriteInt32(l, 4, style | (int)Through);
+            handled = true; // WPF would take the layered flag away again
+        }
+        else if (msg == WM_NCHITTEST) { handled = true; return new IntPtr(-1); } // HTTRANSPARENT
+        return IntPtr.Zero;
+    }
+
+    /// <summary>Covers a screen, one row short of all of it so Windows never takes it for a full-screen program.</summary>
+    public void Cover(System.Drawing.Rectangle screen)
+    {
+        if (screen == area && hwnd != IntPtr.Zero) return;
+        area = screen;
+        if (hwnd == IntPtr.Zero) new WindowInteropHelper(this).EnsureHandle();
         Place();
-        visual.InvalidateVisual();
     }
 
-    void Place() => SetWindowPos(hwnd, HWND_TOPMOST, cx - sizePx / 2, cy - sizePx / 2, sizePx, sizePx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    void Place() => SetWindowPos(hwnd, HWND_TOPMOST, area.X, area.Y, area.Width, area.Height - 1, SWP_NOACTIVATE);
+
+    public void Begin(BurstState b, int x, int y)
+    {
+        b.Cx = x - area.X; b.Cy = y - area.Y;
+        if (visual.Bursts.Count >= 24) visual.Bursts.RemoveAt(0);
+        visual.Bursts.Add(b);
+        idleSince = -1;
+        if (!IsVisible) { Show(); ClickThrough(); Place(); }
+    }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
     {
         base.OnDpiChanged(oldDpi, newDpi);
-        if (Active && hwnd != IntPtr.Zero) Place();
+        if (hwnd != IntPtr.Zero) Place();
     }
 
-    public void Tick(double dt)
+    /// <summary>Moves everything on and draws. Returns false once the window has nothing left to do.</summary>
+    public bool Tick(double dt, double now)
     {
-        if (!Active || burst == null) return;
-        var b = burst;
-        b.Age += dt;
-        bool any = false;
-        for (int i = 0; i < b.Count; i++)
+        if (!IsVisible) return false;
+        if (!Busy)
         {
-            ref var p = ref b.P[i];
-            if (!p.Alive) continue;
-            p.Life -= dt;
-            if (p.Life <= 0) continue;
-            any = true;
-            double drag = Math.Exp(-p.Drag * dt);
-            p.Vx *= drag; p.Vy = p.Vy * drag + p.Gy * dt;
-            p.X += p.Vx * dt; p.Y += p.Vy * dt;
-            p.Rot += p.Vrot * dt;
+            // stay a moment: showing a window again for every click costs more than keeping it
+            if (idleSince < 0) idleSince = now;
+            if (now - idleSince < 1.5) return true;
+            Hide();
+            return false;
+        }
+        for (int n = visual.Bursts.Count - 1; n >= 0; n--)
+        {
+            var b = visual.Bursts[n];
+            b.Age += dt;
+            bool any = false;
+            for (int i = 0; i < b.Count; i++)
+            {
+                ref var p = ref b.P[i];
+                if (!p.Alive) continue;
+                p.Life -= dt;
+                if (p.Life <= 0) continue;
+                any = true;
+                double drag = Math.Exp(-p.Drag * dt);
+                p.Vx *= drag; p.Vy = p.Vy * drag + p.Gy * dt;
+                p.X += p.Vx * dt; p.Y += p.Vy * dt;
+                p.Rot += p.Vrot * dt;
+            }
+            if (!any && b.Age > b.Duration) visual.Bursts.RemoveAt(n);
         }
         visual.Dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        if (!any && b.Age > b.Duration) { Finish(); return; }
-        visual.InvalidateVisual();
+        visual.Draw();
+        return true;
     }
 
-    public void Finish()
-    {
-        Active = false; burst = null; visual.Burst = null;
-        if (IsVisible) Hide();
-    }
+    public void Clear() { visual.Bursts.Clear(); visual.Draw(); if (IsVisible) Hide(); }
 }
 
 sealed class FxVisual : FrameworkElement
 {
-    public BurstState? Burst;
+    public readonly List<BurstState> Bursts = new();
     public double Dpi = 1;
+    // drawn straight into a visual: no layout pass for every picture
+    readonly DrawingVisual canvas = new();
 
-    protected override void OnRender(DrawingContext dc)
+    public FxVisual() { AddVisualChild(canvas); }
+    protected override int VisualChildrenCount => 1;
+    protected override Visual GetVisualChild(int index) => canvas;
+
+    public void Draw()
     {
-        var b = Burst;
-        if (b == null) return;
+        using var dc = canvas.RenderOpen();
+        foreach (var b in Bursts) Draw(dc, b);
+    }
+
+    void Draw(DrawingContext dc, BurstState b)
+    {
         double s = 1.0 / Math.Max(0.5, Dpi); // px -> dip
-        double ox = ActualWidth / 2, oy = ActualHeight / 2;
+        double ox = b.Cx * s, oy = b.Cy * s;
         double age = b.Age;
 
         // flash core
@@ -187,6 +239,7 @@ sealed class FxVisual : FrameworkElement
             br.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(255 * a), 255, 255, 240), 0));
             br.GradientStops.Add(new GradientStop(Color.FromArgb((byte)(200 * a), (byte)(b.FlashR * 255), (byte)(b.FlashG * 255), (byte)(b.FlashB * 255)), 0.35));
             br.GradientStops.Add(new GradientStop(Color.FromArgb(0, (byte)(b.FlashR * 255), (byte)(b.FlashG * 255), (byte)(b.FlashB * 255)), 1));
+            br.Freeze();
             dc.DrawEllipse(br, null, new Point(ox, oy), r, r);
         }
 
@@ -274,50 +327,74 @@ sealed class FxVisual : FrameworkElement
     }
 }
 
-// ======================================================================= pool + controller
-public sealed class FxController
+// ======================================================================= controller
+/// <summary>Runs the screen effects on a thread of their own, in step with the monitor, so they stay smooth while the settings window is busy and never slow it down.</summary>
+public sealed class FxController : IDisposable
 {
-    readonly List<OverlayWindow> windows = new();
-    readonly DispatcherTimer timer;
+    readonly Dictionary<string, OverlayWindow> windows = new();
+    readonly Dispatcher loop;
     readonly Random rng = new();
     readonly Sfx sfx = new();
-    DateTime last = DateTime.UtcNow, lastWheel = DateTime.MinValue, lastSpawn = DateTime.MinValue;
-    const int MaxWindows = 14;
+    DateTime lastWheel = DateTime.MinValue, lastSpawn = DateTime.MinValue;
+    bool drawing;
+    TimeSpan last;
+    /// <summary>Speed test only: when each picture was drawn.</summary>
+    internal static List<long>? Frames;
+    /// <summary>Tests only: draw here (outside the visible screen) instead of on the real screens.</summary>
+    internal static System.Drawing.Rectangle? TestArea;
+    internal IntPtr TestWindow() { IntPtr h = IntPtr.Zero; loop.Invoke(() => h = windows.Values.Select(w => new WindowInteropHelper(w).Handle).FirstOrDefault()); return h; }
 
     public FxController()
     {
-        timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
-        timer.Tick += (_, _) =>
-        {
-            var now = DateTime.UtcNow; double dt = Math.Min(0.05, (now - last).TotalSeconds); last = now;
-            bool any = false;
-            foreach (var w in windows) if (w.Active) { w.Tick(dt); any |= w.Active; }
-            if (!any) timer.Stop();
-        };
+        Dispatcher? d = null;
+        using var ready = new ManualResetEventSlim();
+        var t = new Thread(() => { d = Dispatcher.CurrentDispatcher; d.UnhandledException += (_, e) => { Log.Write("fx: " + e.Exception.Message); e.Handled = true; }; ready.Set(); Dispatcher.Run(); }) { IsBackground = true, Name = "screen-fx", Priority = ThreadPriority.AboveNormal };
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        ready.Wait();
+        loop = d!;
+        // get the main screen's window ready, so the first burst does not have to wait for it
+        Post(() => { if (System.Windows.Forms.Screen.PrimaryScreen is { } s) WindowFor(s); }, DispatcherPriority.Background);
     }
 
-    /// <summary>Closes every overlay window and stops the animation clock (used by background mode).</summary>
-    public void Shutdown()
+    void Post(Action a, DispatcherPriority p = DispatcherPriority.Send) { if (!loop.HasShutdownStarted) loop.BeginInvoke(p, a); }
+
+    OverlayWindow WindowFor(System.Windows.Forms.Screen s)
     {
-        timer.Stop();
-        foreach (var w in windows) { try { w.Finish(); w.Close(); } catch { } }
-        windows.Clear();
+        if (!windows.TryGetValue(s.DeviceName, out var w)) windows[s.DeviceName] = w = new OverlayWindow();
+        w.Cover(TestArea ?? s.Bounds);
+        return w;
     }
+
+    void Tick(object? sender, EventArgs e)
+    {
+        var now = ((RenderingEventArgs)e).RenderingTime;
+        if (now == last) return; // WPF may ask twice for the same picture
+        double dt = Math.Clamp((now - last).TotalSeconds, 0, 0.05); last = now;
+        Frames?.Add(System.Diagnostics.Stopwatch.GetTimestamp());
+        bool any = false;
+        foreach (var w in windows.Values) any |= w.Tick(dt, now.TotalSeconds);
+        if (!any) { drawing = false; CompositionTarget.Rendering -= Tick; }
+    }
+
+    /// <summary>Clears the screen effects (used when background mode rests the lights).</summary>
+    public void Shutdown() => Post(() => { foreach (var w in windows.Values) w.Clear(); });
+
+    public void Dispose() { Shutdown(); loop.BeginInvokeShutdown(DispatcherPriority.Normal); }
 
     /// <summary>One big ring that grows from (x, y) and reaches radiusPx after durMs. Used for waves that travel between mouse, screen and keyboard.</summary>
     public void SpawnRing(int x, int y, double radiusPx, int durMs, string colorMode = "Fire", string color = "#FF8A1E")
     {
         var fx = new ScreenFx { Style = "Shockwave", Particles = 4, Flash = false, Shockwave = true, Sound = false, ColorMode = colorMode, Color = color, GravityPercent = 0,
             SizePercent = (int)Math.Clamp(radiusPx / 190.0 * 100, 40, 1500), DurationMs = (int)Math.Clamp(durMs / 0.75, 200, 4000) };
-        Spawn(fx, x, y, false, 3200);
+        Spawn(fx, x, y, false);
     }
 
-    public void SetupSound(ScreenFx fx) => sfx.Configure(fx.VolumePercent / 100.0);
+    public void SetupSound(ScreenFx fx) { double v = fx.VolumePercent / 100.0; bool on = fx.Sound; Post(() => { if (on) sfx.Configure(v); }, DispatcherPriority.Background); }
 
     /// <summary>Returns true if an effect was spawned.</summary>
-    public bool Handle(Profile profile, InputEvt e, out int sx, out int sy)
+    public bool Handle(Profile profile, InputEvt e)
     {
-        sx = sy = 0;
         var fx = profile.Screen;
         if (!fx.Enabled) return false;
         switch (e.Kind)
@@ -338,10 +415,14 @@ public sealed class FxController
                 break;
         }
 
-        if (e.Kind == InputKind.Key) PositionForKey(fx, out sx, out sy);
-        else { sx = e.X; sy = e.Y; }
-
-        Spawn(fx, sx, sy, e.Kind == InputKind.Key);
+        if ((DateTime.UtcNow - lastSpawn).TotalMilliseconds < 6) return false;
+        lastSpawn = DateTime.UtcNow;
+        Post(() =>
+        {
+            int x = e.X, y = e.Y; bool key = e.Kind == InputKind.Key;
+            if (key) PositionForKey(fx, out x, out y);
+            SpawnNow(fx, x, y, key);
+        });
         return true;
     }
 
@@ -382,24 +463,15 @@ public sealed class FxController
         catch { }
     }
 
-    public void Spawn(ScreenFx fx, int x, int y, bool fromKey, int maxSide = 1400)
+    public void Spawn(ScreenFx fx, int x, int y, bool fromKey) => Post(() => SpawnNow(fx, x, y, fromKey));
+
+    void SpawnNow(ScreenFx fx, int x, int y, bool fromKey)
     {
-        if ((DateTime.UtcNow - lastSpawn).TotalMilliseconds < 6) return;
-        lastSpawn = DateTime.UtcNow;
-        double scale = Math.Clamp(fx.SizePercent, 20, 400) / 100.0;
-        var b = BuildBurst(fx, scale);
-        int half = (int)((b.Style is "Fireworks" or "Confetti" ? 300 : 250) * scale);
-        int side = Math.Clamp(half * 2, 120, maxSide);
-
-        var w = windows.FirstOrDefault(v => !v.Active);
-        if (w == null)
-        {
-            if (windows.Count < MaxWindows) { w = new OverlayWindow(); w.EnsureCreated(); windows.Add(w); }
-            else w = windows.OrderBy(v => v.StartedAt).First();
-        }
-        w.Begin(b, x, y, side);
-        if (!timer.IsEnabled) { last = DateTime.UtcNow; timer.Start(); }
-
+        // a full-screen game hides the effects anyway, and a window on top of it can cost it frames
+        if (TestArea == null && FullScreenGame) return;
+        var b = BuildBurst(fx, Math.Clamp(fx.SizePercent, 20, 1500) / 100.0);
+        WindowFor(System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(x, y))).Begin(b, x, y);
+        if (!drawing) { drawing = true; last = TimeSpan.MaxValue; CompositionTarget.Rendering += Tick; }
         if (fx.Sound && (!fromKey || fx.SoundOnKeys)) sfx.Play(fromKey);
     }
 

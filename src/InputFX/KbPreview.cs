@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -38,6 +38,39 @@ public static class KbModes
     public static int IndexOf(int id) { for (int i = 0; i < All.Length; i++) if (All[i].Id == id) return i; return 0; }
 }
 
+/// <summary>Imitates the keyboard's own built-in modes, for the preview and for lights that follow the keyboard.</summary>
+public static class HwSim
+{
+    public static readonly double[] SpeedFactor = { 0.35, 0.6, 1.0, 1.5, 2.2 };
+
+    public static (double r, double g, double b)[] Frame(int mode, double t, KbLayout layout, IEnumerable<(KbLayout.KeyInfo key, double age, double hue)> presses)
+    {
+        var res = new (double r, double g, double b)[KbLayout.LedCount];
+        if (KbAnims.Fill(mode, t, layout, res)) return res;
+        var live = presses.ToList();
+        // press-reactive modes are simulated from real key presses
+        foreach (var k in layout.Keys)
+        {
+            double sum = 0, hue = 0;
+            foreach (var p in live)
+            {
+                if (p.age < 0) continue;
+                double d = Math.Sqrt((k.X - p.key.X) * (k.X - p.key.X) + (k.Y - p.key.Y) * (k.Y - p.key.Y));
+                double v = mode switch
+                {
+                    12 => d < 8 ? Math.Max(0, 1 - p.age / 1.2) : 0,                                       // Reaction: the pressed key only
+                    4 => d < 8 ? Math.Max(0, 1 - p.age / 0.45) : 0,                                       // Flash away: quick flash
+                    7 => Math.Exp(-Math.Pow((d - p.age * 190) / 26, 2)) * Math.Max(0, 1 - p.age / 1.3),   // Ripples
+                    _ => 0
+                };
+                if (v > sum) { sum = v; hue = p.hue; }
+            }
+            if (sum > 0.01) { var c = Col.Hsv(hue, .85, 1); res[k.Led] = (c.r * sum, c.g * sum, c.b * sum); }
+        }
+        return res;
+    }
+}
+
 /// <summary>Draws the keyboard and animates an approximation of a lighting mode, or of the custom stream burst.</summary>
 public sealed class KbPreview : FrameworkElement
 {
@@ -47,6 +80,8 @@ public sealed class KbPreview : FrameworkElement
     readonly Random rng = new(3);
     readonly List<(KbLayout.KeyInfo key, double at, bool real)> presses = new();
     double lastDemo;
+    // the picture is drawn once; every frame only changes the colours that are different
+    readonly SolidColorBrush[] fill, glowing;
 
     public int HwMode { get; set; } = 7;
     public bool UseStream { get; set; }
@@ -58,26 +93,45 @@ public sealed class KbPreview : FrameworkElement
     public KbPreview()
     {
         Height = 250; MinWidth = 520;
-        timer.Tick += (_, _) => InvalidateVisual();
+        fill = layout.Keys.Select(_ => new SolidColorBrush(Colors.Black)).ToArray();
+        glowing = layout.Keys.Select(_ => new SolidColorBrush(Colors.Transparent)).ToArray();
+        timer.Tick += (_, _) => { if (OnScreen.Sees(this)) Animate(); };
         IsVisibleChanged += (_, e) => { if ((bool)e.NewValue) timer.Start(); else timer.Stop(); };
     }
 
     double Now => (Stopwatch.GetTimestamp() - t0) / (double)Stopwatch.Frequency;
 
-    public void Press(int vk)
+    public void Press(InputEvt e)
     {
         if (!IsVisible) return;
-        if (!layout.ByVk.TryGetValue(vk, out var k)) return;
+        if (layout.Find(e) is not { } k) return;
         presses.Add((k, Now, true));
         if (presses.Count > 30) presses.RemoveAt(0);
     }
 
     protected override Size MeasureOverride(Size a) => new(double.IsInfinity(a.Width) ? 600 : a.Width, Height);
 
+    static readonly Brush Case = Frozen(Color.FromRgb(18, 20, 24));
+    static Brush Frozen(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+
     protected override void OnRender(DrawingContext dc)
     {
+        dc.DrawRoundedRectangle(Case, null, new Rect(0, 0, ActualWidth, ActualHeight), 8, 8);
+        const double lw = 740, lh = 262; // layout extents with margin
+        double s = Math.Min((ActualWidth - 20) / lw, (ActualHeight - 12) / lh);
+        double ox = (ActualWidth - lw * s) / 2 - 20 * s, oy = (ActualHeight - lh * s) / 2 + 2 * s;
+        for (int i = 0; i < layout.Keys.Count; i++)
+        {
+            var k = layout.Keys[i];
+            var rect = new Rect(ox + (k.X - k.W / 2) * s + 1, oy + (k.Y - k.H / 2) * s + 1, Math.Max(3, k.W * s - 2), Math.Max(3, k.H * s - 2));
+            dc.DrawRoundedRectangle(glowing[i], null, Rect.Inflate(rect, 2.5, 2.5), 5, 5);
+            dc.DrawRoundedRectangle(fill[i], null, rect, 3, 3);
+        }
+    }
+
+    internal void Animate()
+    {
         double now = Now;
-        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(18, 20, 24)), null, new Rect(0, 0, ActualWidth, ActualHeight), 8, 8);
         presses.RemoveAll(p => now - p.at > 3);
 
         // automatic demo presses so Reaction / bursts are visible without typing
@@ -85,70 +139,56 @@ public sealed class KbPreview : FrameworkElement
         if (wantsPresses && now - lastDemo > 1.3 && !presses.Any(p => p.real && now - p.at < 4))
         {
             lastDemo = now;
-            var k = layout.Keys[rng.Next(layout.Keys.Count)];
-            presses.Add((k, now, false));
+            presses.Add((layout.Keys[rng.Next(layout.Keys.Count)], now, false));
         }
-
-        const double lw = 740, lh = 262; // layout extents with margin
-        double s = Math.Min((ActualWidth - 20) / lw, (ActualHeight - 12) / lh);
-        double ox = (ActualWidth - lw * s) / 2 - 20 * s, oy = (ActualHeight - lh * s) / 2 + 2 * s;
 
         (double r, double g, double b)[] col;
         if (UseStream)
         {
-            var live = presses.Select(p => (p.key, now - p.at, Burst(p.key)[0], Burst(p.key)[1], Burst(p.key)[2]));
-            col = KbCompose.Compute(layout, Stream, live, now, Stream.AudioEnabled ? AudioAnalyzer.Instance.Snapshot() : null);
+            var c = Burst();
+            col = KbCompose.Compute(layout, Stream, presses.Select(p => (p.key, now - p.at, c.r, c.g, c.b)), now, Stream.AudioEnabled ? AudioAnalyzer.Instance.Snapshot() : null);
             double br = Math.Clamp(Stream.Brightness, 0, 100) / 100.0;
             for (int i = 0; i < col.Length; i++) col[i] = (col[i].r * br, col[i].g * br, col[i].b * br);
         }
         else col = HwColors(now);
 
-        foreach (var k in layout.Keys)
+        for (int i = 0; i < layout.Keys.Count; i++)
         {
-            var c = col[k.Led];
+            var c = col[layout.Keys[i].Led];
             double glow = Math.Max(c.r, Math.Max(c.g, c.b));
-            var fill = new SolidColorBrush(Color.FromRgb(B(0.10 + c.r * .9), B(0.10 + c.g * .9), B(0.11 + c.b * .9)));
-            var rect = new Rect(ox + (k.X - k.W / 2) * s + 1, oy + (k.Y - k.H / 2) * s + 1, Math.Max(3, k.W * s - 2), Math.Max(3, k.H * s - 2));
-            if (glow > .35) dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb((byte)(40 * glow), B(c.r), B(c.g), B(c.b))), null, Rect.Inflate(rect, 2.5, 2.5), 5, 5);
-            dc.DrawRoundedRectangle(fill, null, rect, 3, 3);
+            OnScreen.Set(fill[i], Color.FromRgb(B(0.10 + c.r * .9), B(0.10 + c.g * .9), B(0.11 + c.b * .9)));
+            OnScreen.Set(glowing[i], glow > .35 ? Color.FromArgb((byte)(40 * Math.Min(1, glow)), B(c.r), B(c.g), B(c.b)) : Colors.Transparent);
         }
     }
 
-    double[] Burst(KbLayout.KeyInfo _)
+    (double r, double g, double b) Burst()
     {
-        if (Stream.RainbowBurst) { var h = Col.Hsv(Now * 90, .9, 1); return new[] { h.r, h.g, h.b }; }
+        if (Stream.RainbowBurst) return Col.Hsv(Now * 90, .9, 1);
         var c = Col.Parse(Stream.BurstColor, Color.FromRgb(255, 106, 0));
-        return new[] { c.R / 255.0, c.G / 255.0, c.B / 255.0 };
+        return (c.R / 255.0, c.G / 255.0, c.B / 255.0);
     }
 
     static byte B(double v) => (byte)(Math.Clamp(v, 0, 1) * 255);
 
-    (double r, double g, double b)[] HwColors(double t)
-    {
-        var res = new (double r, double g, double b)[KbLayout.LedCount];
-        if (KbAnims.Fill(HwMode, t * HwSpeedFactor, layout, res)) return res;
-        // press-reactive modes are simulated from real key presses
-        foreach (var k in layout.Keys)
-        {
-            double sum = 0, hue = 0;
-            foreach (var p in presses)
-            {
-                double age = t - p.at; if (age < 0) continue;
-                double d = Math.Sqrt((k.X - p.key.X) * (k.X - p.key.X) + (k.Y - p.key.Y) * (k.Y - p.key.Y));
-                double v = 0;
-                switch (HwMode)
-                {
-                    case 12: if (d < 8) v = Math.Max(0, 1 - age / 1.2); break;                       // Reaction: the pressed key only
-                    case 4: if (d < 8) v = Math.Max(0, 1 - age / 0.45); break;                       // Flash away: quick flash
-                    case 7: v = Math.Exp(-Math.Pow((d - age * 190) / 26, 2)) * Math.Max(0, 1 - age / 1.3); break; // Ripples
-                }
-                if (v > sum) { sum = v; hue = (p.at * 70) % 360; }
-            }
-            if (sum > 0.01) { var c = Col.Hsv(hue, .85, 1); res[k.Led] = (c.r * sum, c.g * sum, c.b * sum); }
-        }
-        return res;
-    }
-
-    static double Hash(int n) { unchecked { uint h = (uint)n * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; return (h & 0xFFFF) / 65535.0; } }
+    (double r, double g, double b)[] HwColors(double t) =>
+        HwSim.Frame(HwMode, t * HwSpeedFactor, layout, presses.Select(p => (p.key, t - p.at, (p.at * 70) % 360)));
 }
 
+/// <summary>Helpers for the live pictures in the settings window.</summary>
+static class OnScreen
+{
+    /// <summary>False when the element is hidden, scrolled out of sight or in a minimized window: then there is nothing to animate.</summary>
+    public static bool Sees(FrameworkElement e)
+    {
+        if (!e.IsVisible || Window.GetWindow(e) is { WindowState: WindowState.Minimized }) return false;
+        for (DependencyObject? d = VisualTreeHelper.GetParent(e); d != null; d = VisualTreeHelper.GetParent(d))
+            if (d is System.Windows.Controls.ScrollViewer sv)
+            {
+                var r = e.TransformToAncestor(sv).TransformBounds(new Rect(e.RenderSize));
+                return r.Bottom > 0 && r.Top < sv.ActualHeight;
+            }
+        return true;
+    }
+
+    public static void Set(SolidColorBrush b, Color c) { if (b.Color != c) b.Color = c; }
+}

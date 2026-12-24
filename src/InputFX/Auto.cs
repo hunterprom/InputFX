@@ -36,9 +36,12 @@ public sealed class GameGuard
     public bool Locked { get; private set; }
     public string Reason { get; private set; } = "";
     DateTime nextCheck = DateTime.MinValue;
+    readonly object gate = new();
 
     /// <summary>Cheap to call often: re-evaluates at most every 700 ms.</summary>
-    public bool Check()
+    public bool Check() { lock (gate) return CheckNow(); }
+
+    bool CheckNow()
     {
         if (DateTime.UtcNow < nextCheck) return Locked;
         nextCheck = DateTime.UtcNow.AddMilliseconds(700);
@@ -50,7 +53,7 @@ public sealed class GameGuard
             var name = Native.ProcessNameOf(fg);
             if (why == "" && name != null)
             {
-                if (Games.Contains(name) || Extra.Any(x => string.Equals(x.Trim().Replace(".exe", ""), name, StringComparison.OrdinalIgnoreCase))) why = $"'{name}' is on the game list";
+                if (Games.Contains(name) || Extra.ToArray().Any(x => string.Equals(x.Trim().Replace(".exe", ""), name, StringComparison.OrdinalIgnoreCase))) why = $"'{name}' is on the game list";
                 else
                 {
                     var path = Native.ProcessPathOf(fg)?.ToLowerInvariant();
@@ -96,6 +99,8 @@ public sealed class AutoRunner
     Func<IEnumerable<AutoTool>> tools = () => Array.Empty<AutoTool>();
 
     public AutoRunner(GameGuard g) { Guard = g; }
+    /// <summary>Runs starts and stops in order, away from the keyboard hook (checking for games takes a moment).</summary>
+    public Action<Action> Post = a => a();
     public void SetSource(Func<IEnumerable<AutoTool>> f) => tools = f;
 
     public bool Active { get { lock (gate) return running.Count > 0; } }
@@ -104,11 +109,11 @@ public sealed class AutoRunner
     public bool Key(int vk, bool down, bool repeat)
     {
         AutoTool? hit = null;
-        foreach (var t in tools()) if (t.Enabled && Keys.Parse(t.Hotkey) == vk) { hit = t; break; }
+        foreach (var t in tools().ToArray()) if (t.Enabled && Keys.Parse(t.Hotkey) == vk) { hit = t; break; }
         if (hit == null) return false;
         if (repeat) return true;
-        if (hit.Mode == "Hold") { if (down) Start(hit); else Stop(hit); }
-        else if (down) { if (IsRunning(hit)) Stop(hit); else Start(hit); }
+        if (hit.Mode == "Hold") Post(() => { if (down) Start(hit); else Stop(hit); });
+        else if (down) Post(() => { if (IsRunning(hit)) Stop(hit); else Start(hit); });
         return true;
     }
 
@@ -126,7 +131,7 @@ public sealed class AutoRunner
         Notice?.Invoke($"{t.Name} ON ({t.Target}, {Math.Clamp(t.Cps, 1, 30)} per second)");
     }
 
-    public void Stop(AutoTool t) { lock (gate) { if (running.TryGetValue(t, out var c)) c.Cancel(); } Notice?.Invoke(t.Name + " off"); }
+    public void Stop(AutoTool t) { lock (gate) { if (!running.TryGetValue(t, out var c)) return; c.Cancel(); } Notice?.Invoke(t.Name + " off"); }
     public void StopAll() { lock (gate) foreach (var c in running.Values) c.Cancel(); }
 
     void Loop(AutoTool t, CancellationToken ct)
@@ -136,6 +141,9 @@ public sealed class AutoRunner
         var sw = Stopwatch.StartNew();
         double next = 0; int count = 0;
         int vk = t.Kind == "Key" ? Keys.Parse(t.Target) : 0;
+        Native.timeBeginPeriod(1);
+        try
+        {
         while (!ct.IsCancellationRequested)
         {
             if (Guard.Check()) { Notice?.Invoke($"{t.Name} stopped: {Guard.Reason}."); break; }
@@ -143,10 +151,12 @@ public sealed class AutoRunner
             {
                 if (t.Kind == "Key") { if (vk != 0) { Injector.Key(vk, true); Thread.Sleep(8); Injector.Key(vk, false); } }
                 else { Injector.MouseButton(t.Target, true); Thread.Sleep(6); Injector.MouseButton(t.Target, false); }
-                count++; next += interval;
+                count++; next = Math.Max(next + interval, sw.Elapsed.TotalMilliseconds - interval); // never catch up in a burst
                 if (t.Limit > 0 && count >= t.Limit) { Notice?.Invoke($"{t.Name} finished ({count})"); break; }
             }
             else ct.WaitHandle.WaitOne(1);
         }
+        }
+        finally { Native.timeEndPeriod(1); }
     }
 }

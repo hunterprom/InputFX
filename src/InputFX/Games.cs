@@ -376,7 +376,7 @@ public sealed class DoomLite : Game
         }
     }
 
-    bool Wall(double x, double y) => Map[(int)y][(int)x] == '#';
+    bool Wall(double x, double y) => !(x >= 0 && y >= 0 && x < 10 && y < 9) || Map[(int)y][(int)x] == '#';
 
     public override void Press(Btn b)
     {
@@ -425,11 +425,12 @@ public sealed class DoomLite : Game
         if (Over) return;
         tick++;
         if (flash > 0) flash--;
+        if (imps.Count == 0) Spawn();
         if (tick % 3 == 0)
             for (int i = 0; i < imps.Count; i++)
             {
-                double dx = px - imps[i].x, dy = py - imps[i].y, d = Math.Sqrt(dx * dx + dy * dy);
-                if (d < 0.7) { hp--; imps[i] = (imps[i].x - dx / d * 1.5, imps[i].y - dy / d * 1.5); if (Wall(imps[i].x, imps[i].y)) imps[i] = (px + dx, py + dy); if (hp <= 0) { Over = true; return; } continue; }
+                double dx = px - imps[i].x, dy = py - imps[i].y, d = Math.Max(1e-3, Math.Sqrt(dx * dx + dy * dy));
+                if (d < 0.7) { hp--; imps[i] = (imps[i].x - dx / d * 1.5, imps[i].y - dy / d * 1.5); if (Wall(imps[i].x, imps[i].y)) imps[i] = (px - dx, py - dy); if (hp <= 0) { Over = true; return; } continue; }
                 double nx = imps[i].x + dx / d * 0.32, ny = imps[i].y + dy / d * 0.32;
                 if (!Wall(nx, imps[i].y)) imps[i] = (nx, imps[i].y);
                 if (!Wall(imps[i].x, ny)) imps[i] = (imps[i].x, ny);

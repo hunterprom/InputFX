@@ -12,7 +12,7 @@ internal static class Native
     public const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105;
     public const int WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202, WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205,
         WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP = 0x208, WM_MOUSEWHEEL = 0x20A, WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C,
-        WM_MOUSEHWHEEL = 0x20E;
+        WM_MOUSEHWHEEL = 0x20E, WM_MOUSEMOVE = 0x200;
     public const uint LLKHF_EXTENDED = 0x01, LLKHF_INJECTED = 0x10;
     public const uint EVENT_SYSTEM_FOREGROUND = 3, WINEVENT_OUTOFCONTEXT = 0;
 
@@ -73,6 +73,13 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT p);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize, dwTime; }
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
 
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint thread, uint flags);
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr h);
@@ -80,6 +87,11 @@ internal static class Native
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int idx);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int idx, IntPtr v);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [StructLayout(LayoutKind.Sequential)] public struct MARGINS { public int Left, Right, Top, Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("dwmapi.dll")] public static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref MARGINS m);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
 
     [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -88,19 +100,28 @@ internal static class Native
     public static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder sb, ref int size);
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct PROCESS_POWER_THROTTLING_STATE { public uint Version, ControlMask, StateMask; }
-    [DllImport("kernel32.dll")] public static extern bool SetProcessInformation(IntPtr h, int cls, ref PROCESS_POWER_THROTTLING_STATE s, uint size);
     [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr h, IntPtr min, IntPtr max);
 
-    /// <summary>Windows "efficiency mode": the process runs on the most power-efficient cores at low priority.</summary>
-    public static void SetEfficiencyMode(bool on)
+    /// <summary>Gives memory that is not in use back to Windows (after the settings window closed).</summary>
+    public static void TrimMemory()
     {
-        var st = new PROCESS_POWER_THROTTLING_STATE { Version = 1, ControlMask = 1, StateMask = on ? 1u : 0u };
-        SetProcessInformation(GetCurrentProcess(), 4, ref st, (uint)Marshal.SizeOf<PROCESS_POWER_THROTTLING_STATE>());
-        try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = on ? System.Diagnostics.ProcessPriorityClass.BelowNormal : System.Diagnostics.ProcessPriorityClass.Normal; } catch { }
-        if (on) { GC.Collect(); GC.WaitForPendingFinalizers(); SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1)); }
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1));
+    }
+
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    static long fullAsked = long.MinValue; static volatile bool full;
+    /// <summary>A program (nearly always a game) has the whole screen to itself. Asks Windows at most once a second.</summary>
+    public static bool FullScreenGame
+    {
+        get
+        {
+            long now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref fullAsked) < 1000) return full;
+            Interlocked.Exchange(ref fullAsked, now);
+            return full = SHQueryUserNotificationState(out int s) == 0 && s == 3;
+        }
     }
 
     public static string? ProcessPathOf(IntPtr hwnd)

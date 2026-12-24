@@ -5,18 +5,27 @@ namespace InputFX;
 
 /// <summary>
 /// Live lighting for the Galahad mouse, using the sequence its own "Music-lighting" feature sends:
-/// 1) switch the lighting block (memory 0x18-0x1F) to live mode by writing zeros WITHOUT the flash-commit frame (so nothing is saved),
-/// 2) stream feature report 7 "07 13 ff e1 LEVEL 00 03 ff" (LEVEL 0x10-0x17) fast, no slow save needed,
-/// 3) put the block back when finished.
+/// 1) the vendor's opening sequence on the lighting block (memory 0x18-0x1F). It only fills the mouse's write buffer and reads the block
+///    back; without the commit frame (07 18 09) nothing is saved, so the stored settings stay as they are,
+/// 2) stream feature report 7 zone or level frames fast, no slow save needed,
+/// 3) the same sequence again when finished.
+/// Never runs at the same time as a full save (HwLab.MouseGate): frames mixed into a save could damage the stored button settings.
 /// </summary>
 public sealed class MouseLive : IDisposable
 {
     HidStream? stream;
     Thread? worker;
     volatile bool running;
+    ManualResetEvent stop = new(false);
+    readonly object ctl = new();
+    /// <summary>Calibration: show this zone mask, blinking, instead of anything else. -1 = off.</summary>
+    volatile int probe = -1;
+    /// <summary>Zone masks of the left and right side (from calibration).</summary>
+    public static byte LeftMask = 0xF0, RightMask = 0x0F;
     readonly AutoResetEvent wake = new(false);
     int pending;
-    bool live;
+    volatile bool live;
+    bool entered;
     public Func<int> RestoreVariant = () => 0;
     public volatile bool AudioReactive;
     public volatile MouseHw Settings = new();
@@ -55,7 +64,7 @@ public sealed class MouseLive : IDisposable
     static readonly byte[] ZoneMode = { 0x07, 0x13, 0xFF, 0xA2, 0x0B, 0x00, 0x03, 0xFF };
     static byte[] ZoneMask(byte m) => new byte[] { 0x07, 0x14, 0x8F, m, 0x0B, 0x00, 0x03, 0xFF };
 
-    static byte MaskOf(string? z) => z switch { "A" => 0xF0, "B" => 0x0F, "All" => 0xFF, "Both" => 0xFF, _ => 0x00 };
+    static byte MaskOf(string? z) => z switch { "A" => LeftMask, "B" => RightMask, "All" => 0xFF, "Both" => 0xFF, _ => 0x00 };
 
     /// <summary>One zone frame pair: the mode frame and the zone mask.</summary>
     static void Zones(HidStream s, byte mask) { s.SetFeature(ZoneMode); s.SetFeature(ZoneMask(mask)); }
@@ -80,7 +89,7 @@ public sealed class MouseLive : IDisposable
         ("FlipFlop", "Flip-flop (A/B alternate)"), ("Roll", "Roll (A, both, B)"), ("Sos", "SOS (morse)"), ("Train", "Pulse train"), ("Pop", "Pop (old sweep)"),
     };
 
-    /// <summary>Zone masks over time for the chosen style: A = F0, B = 0F, both = FF. When the idle light already covers the flash, the flash becomes a blink off.</summary>
+    /// <summary>Zone masks over time for the chosen style: A = left, B = right, both = FF. When the idle light already covers the flash, the flash becomes a blink off.</summary>
     public static List<(byte mask, int ms)> ZoneShape(MouseHw m)
     {
         double sp = Math.Clamp(m.PulseSpeedPercent, 25, 400) / 100.0;
@@ -88,8 +97,8 @@ public sealed class MouseLive : IDisposable
         byte idle = MaskOf(m.IdleLight), flash = MaskOf(m.PulseZones);
         byte on = idle == flash && idle != 0 ? (byte)0x00 : flash;
         int hold = Math.Clamp(m.PulseHoldMs, 0, 600);
-        byte A = 0xF0, B = 0x0F, AB = 0xFF;
-        if (idle == AB) { A = 0x0F; B = 0xF0; AB = 0x00; } // idle on: the pattern is drawn by switching zones OFF
+        byte A = LeftMask, B = RightMask, AB = 0xFF;
+        if (idle == AB) { A = (byte)~LeftMask; B = (byte)~RightMask; AB = 0x00; } // idle on: the pattern is drawn by switching zones OFF
         var r = new List<(byte, int)>();
         void On(double ms) => r.Add((on, W(ms)));
         void Off(double ms) => r.Add((idle, W(ms)));
@@ -128,55 +137,81 @@ public sealed class MouseLive : IDisposable
 
     static void ExitLive(HidStream s, int variant) => Block(s, HwLab.MouseBlock18(variant));
 
+    /// <summary>Switches live lighting on or off. Returns at once: the worker puts the mouse back and only then releases HwLab.MouseGate, which every other mouse user waits for.</summary>
     public void Enable(bool on)
     {
-        if (on && !running)
+        lock (ctl)
         {
-            running = true;
-            worker = new Thread(Loop) { IsBackground = true, Name = "mouse-live" };
-            worker.Start();
-        }
-        else if (!on && running)
-        {
-            running = false; wake.Set(); worker?.Join(2000);
+            if (on && !running)
+            {
+                running = true;
+                var me = stop = new ManualResetEvent(false);
+                worker = new Thread(() => Loop(me)) { IsBackground = true, Name = "mouse-live" };
+                worker.Start();
+            }
+            else if (!on && running)
+            {
+                running = false; stop.Set(); wake.Set();
+            }
         }
     }
 
+    /// <summary>Calibration: blinks one zone mask until changed. Pass -1 to stop.</summary>
+    public void Probe(int mask) { probe = mask; if (mask >= 0) Enable(true); wake.Set(); }
+    public bool Live => live;
+
     public void Pulse() { Interlocked.Exchange(ref pending, 1); wake.Set(); }
 
-    bool Open()
+    bool Open(ManualResetEvent stop)
     {
         try
         {
             var dev = HwLab.FindMouse();
             if (dev == null) { Status = "mouse not found"; return false; }
             stream = dev.Open();
-            EnterLive(stream); live = true;
-            Thread.Sleep(2200); // the mouse app waits about 2 seconds after the switch before it streams
-            for (int k = 0; k < 3; k++) { stream.SetFeature(Init); Thread.Sleep(280); stream.SetFeature(Level(0)); Thread.Sleep(220); }
+            Status = "switching to live mode";
+            entered = true; // from here on the way out has to put the mouse back
+            EnterLive(stream);
+            if (stop.WaitOne(2200)) return false; // the mouse app waits about 2 seconds after the switch before it streams
+            for (int k = 0; k < 3; k++) { stream.SetFeature(Init); stop.WaitOne(280); stream.SetFeature(Level(0)); stop.WaitOne(220); }
+            live = true;
             Status = "live";
             Log.Write("mouse live: entered live mode");
             return true;
         }
-        catch (Exception e) { Status = "mouse: " + e.Message; Log.Write("mouse live open: " + e.Message); return false; }
+        catch (Exception e) { Status = "mouse: " + e.Message; if (openErrors++ < 3) Log.Write("mouse live open: " + e.Message); Drop(); return false; }
     }
 
-    void Loop()
+    int openErrors;
+    void Drop() { try { stream?.Dispose(); } catch { } stream = null; live = entered = false; }
+
+    void Loop(ManualResetEvent me)
     {
+        // a full save of the mouse settings must never be interrupted by live frames
+        while (!HwLab.MouseGate.Wait(200)) if (me.WaitOne(0)) return;
         try
         {
-            while (running)
+            while (!me.WaitOne(0))
             {
+                int show = probe;
+                if (show >= 0)
+                {
+                    if (stream == null && !Open(me)) { me.WaitOne(1500); continue; }
+                    try { Zones(stream!, (byte)show); if (me.WaitOne(320)) break; Zones(stream!, 0); me.WaitOne(180); }
+                    catch (Exception e) { Log.Write("mouse probe: " + e.Message); Drop(); me.WaitOne(500); }
+                    continue;
+                }
                 bool audio = AudioReactive;
                 if (audio && !audioHeld) { AudioAnalyzer.Instance.Acquire(); audioHeld = true; }
                 else if (!audio && audioHeld) { AudioAnalyzer.Instance.Release(); audioHeld = false; }
                 bool zoneIdle = !audio && Settings.PulseMode != "Bar" && Settings.ClickPulse;
                 wake.WaitOne(audio ? 45 : zoneIdle ? 350 : 2000);
-                if (!running) break;
+                if (me.WaitOne(0)) break;
+                if (probe >= 0) continue;
                 bool clicked = Interlocked.Exchange(ref pending, 0) != 0;
                 if (!clicked && audio)
                 {
-                    if (stream == null && !Open()) { Thread.Sleep(1000); continue; }
+                    if (stream == null && !Open(me)) { me.WaitOne(1500); continue; }
                     try
                     {
                         double gain = 0.5 + Math.Clamp(Settings.AudioSensitivity, 0, 100) / 100.0 * 1.5;
@@ -184,35 +219,36 @@ public sealed class MouseLive : IDisposable
                         int l = (int)Math.Round(Math.Pow(v, 1.6) * 7);
                         if (l != lastLevel || ++sinceSend >= 6) { stream!.SetFeature(Level(l)); lastLevel = l; sinceSend = 0; if (audioSends++ < 3) Log.Write("mouse live: audio level " + l); }
                     }
-                    catch (Exception e) { Log.Write("mouse audio: " + e.Message); try { stream?.Dispose(); } catch { } stream = null; live = false; }
+                    catch (Exception e) { Log.Write("mouse audio: " + e.Message); Drop(); me.WaitOne(500); }
                     continue;
                 }
                 if (!clicked)
                 {
-                    if (zoneIdle && live && stream != null) { try { Zones(stream, MaskOf(Settings.IdleLight)); } catch { } }
+                    if (zoneIdle && live && stream != null) { try { Zones(stream, MaskOf(Settings.IdleLight)); } catch { Drop(); } }
                     continue;
                 }
-                if (stream == null && !Open()) { Thread.Sleep(1000); continue; }
+                if (stream == null && !Open(me)) { me.WaitOne(1500); continue; }
                 try
                 {
                     PlayPulse(stream!, Settings);
                     pulses++; if (pulses <= 3) Log.Write("mouse live: pulse sent");
                 }
-                catch (Exception e) { Log.Write("mouse live: " + e.Message); try { stream?.Dispose(); } catch { } stream = null; live = false; }
+                catch (Exception e) { Log.Write("mouse live: " + e.Message); Drop(); me.WaitOne(500); }
             }
         }
         finally
         {
             if (audioHeld) { AudioAnalyzer.Instance.Release(); audioHeld = false; }
-            try { if (stream != null && live) ExitLive(stream, RestoreVariant()); } catch (Exception e) { Log.Write("mouse live exit: " + e.Message); }
-            try { stream?.Dispose(); } catch { }
-            stream = null; live = false; Status = "off";
+            try { if (stream != null && entered) ExitLive(stream, RestoreVariant()); } catch (Exception e) { Log.Write("mouse live exit: " + e.Message); }
+            Drop(); Status = "off";
+            HwLab.MouseGate.Release();
         }
     }
 
     /// <summary>For the Test button: enter live mode, pulse four times, put the mouse back.</summary>
     public static string Test(int variant, MouseHw? settings = null)
     {
+        if (!HwLab.MouseGate.Wait(4000)) return "The mouse is busy. Try again in a moment.";
         try
         {
             var dev = HwLab.FindMouse();
@@ -231,6 +267,7 @@ public sealed class MouseLive : IDisposable
             return "Sent 4 pulses, then put the mouse back.";
         }
         catch (Exception e) { return "Failed: " + e.Message; }
+        finally { HwLab.MouseGate.Release(); }
     }
 
     /// <summary>Puts the mouse's lighting block back after live mode was left on (for example when InputFX was force-closed). Runs with: InputFX.exe --mouse-restore</summary>
@@ -247,5 +284,5 @@ public sealed class MouseLive : IDisposable
         catch (Exception e) { return "Failed: " + e.Message; }
     }
 
-    public void Dispose() => Enable(false);
+    public void Dispose() { Enable(false); worker?.Join(3000); }
 }

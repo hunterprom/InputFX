@@ -137,6 +137,44 @@ public class Profile
     public override string ToString() => Name;
 }
 
+/// <summary>How one connected light takes part in the sync.</summary>
+public class SyncDevice
+{
+    public bool Enabled { get; set; } = true;
+    public int Brightness { get; set; } = 100;
+    public bool Reverse { get; set; } = false;
+    /// <summary>Whole, Left, Middle, Right: which part of the picture it shows.</summary>
+    public string Side { get; set; } = "Whole";
+    /// <summary>Calibration: light number to physical key code (see PhysicalKey).</summary>
+    public Dictionary<int, int> Keys { get; set; } = new();
+}
+
+/// <summary>A light on the home network.</summary>
+public class NetLight
+{
+    /// <summary>WLED or Govee</summary>
+    public string Kind { get; set; } = "WLED";
+    public string Address { get; set; } = "";
+    public string Name { get; set; } = "";
+}
+
+public class SyncCfg
+{
+    public bool Enabled { get; set; } = false;
+    public bool OpenRgb { get; set; } = true;
+    public string OpenRgbHost { get; set; } = "127.0.0.1";
+    public int OpenRgbPort { get; set; } = 6742;
+    /// <summary>Start OpenRGB in the tray when it is installed but not running.</summary>
+    public bool StartOpenRgb { get; set; } = true;
+    public int Brightness { get; set; } = 100;
+    /// <summary>The Galahad mouse joins in full colour through OpenRGB instead of InputFX's own click pulse.</summary>
+    public bool MouseColors { get; set; } = false;
+    public List<NetLight> Lights { get; set; } = new();
+    public System.Collections.Concurrent.ConcurrentDictionary<string, SyncDevice> Devices { get; set; } = new();
+
+    public SyncDevice For(string id) => Devices.GetOrAdd(id, _ => new SyncDevice());
+}
+
 public class AppConfig
 {
     public int Version { get; set; } = 1;
@@ -148,14 +186,21 @@ public class AppConfig
     public int LastKbMode { get; set; } = 0;
     /// <summary>What was last written to the keyboard (mode|speed|brightness|colour); empty forces a rewrite.</summary>
     public string LastKbSig { get; set; } = "";
-    /// <summary>The keyboard's own mode used while background mode is on.</summary>
+    /// <summary>The keyboard's own mode used in background mode when RestLightsInBackground is on.</summary>
     public int EcoKbMode { get; set; } = 11;
     /// <summary>Index into HwLab.MouseVariants that was last written to the mouse (0 = Button Response).</summary>
     public int LastMouseVariant { get; set; } = 0;
     /// <summary>The first-run device window has been completed.</summary>
     public bool WizardDone { get; set; } = false;
-    /// <summary>Background (low power) mode: no overlay, no streamed lights, no audio, no games. Remaps and macros keep working.</summary>
-    public bool EcoMode { get; set; } = false;
+    /// <summary>InputFX runs without its window. Never saved: starting InputFX always starts it normally.</summary>
+    [JsonIgnore] public bool Background { get; set; }
+    /// <summary>Optional: in background mode also hand the lights back to the devices' own animations. Off: everything keeps running.</summary>
+    public bool RestLightsInBackground { get; set; } = false;
+    [JsonIgnore] public bool Resting => Background && RestLightsInBackground;
+    public SyncCfg Sync { get; set; } = new();
+    /// <summary>Which mouse light zones sit on the left and on the right (found with mouse calibration).</summary>
+    public int MouseMaskLeft { get; set; } = 0xF0;
+    public int MouseMaskRight { get; set; } = 0x0F;
     /// <summary>Extra program names (no .exe) where automation must stay off. The built-in game, anti-cheat and full-screen rules always apply.</summary>
     public List<string> ExtraGameApps { get; set; } = new();
     public AlertsCfg Alerts { get; set; } = new();
@@ -209,20 +254,37 @@ public static class ConfigStore
 
     static void Normalize(AppConfig c)
     {
+        c.Alerts ??= new(); c.Sync ??= new(); c.ExtraGameApps ??= new(); c.HighScores ??= new();
+        c.Sync.Lights ??= new(); c.Sync.Devices ??= new();
+        foreach (var p in c.Profiles) { p.Screen ??= new(); p.Keyboard ??= new(); p.Mouse ??= new(); p.Remaps ??= new(); p.Macros ??= new(); p.AutoTools ??= new(); p.Apps ??= new(); }
         if (!c.Profiles.Any(p => p.IsDefault)) c.Profiles[0].IsDefault = true;
         if (!c.Profiles.Any(p => p.Name == c.ActiveProfile)) c.ActiveProfile = c.Profiles.First(p => p.IsDefault).Name;
     }
 
     static readonly object saveLock = new();
-    public static void Save(AppConfig c)
+    public static void Save(AppConfig c) => Snapshot(c)();
+
+    static int taken, written;
+    /// <summary>Takes the settings as they are now; the returned action writes them and may run on any thread. An older snapshot never overwrites a newer one.</summary>
+    public static Action Snapshot(AppConfig c)
+    {
+        string json;
+        try { json = JsonSerializer.Serialize(c, Opt); } catch (Exception e) { Log.Write("config save failed: " + e.Message); return () => { }; }
+        int number = Interlocked.Increment(ref taken);
+        return () => Write(json, number);
+    }
+
+    static void Write(string json, int number)
     {
         lock (saveLock)
         {
+            if (number < written) return;
+            written = number;
             try
             {
                 Directory.CreateDirectory(Dir);
                 var tmp = FilePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(c, Opt));
+                File.WriteAllText(tmp, json);
                 File.Move(tmp, FilePath, true);
             }
             catch (Exception e) { Log.Write("config save failed: " + e.Message); }

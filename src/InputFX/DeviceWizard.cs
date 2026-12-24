@@ -25,6 +25,29 @@ public static class DeviceCatalog
         return null;
     }
 
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<(ushort, ushort), string> names = new();
+
+    /// <summary>
+    /// The name a device gives itself. A device that hangs only answers after about 5 seconds, or not at all, so every device is asked
+    /// once, and nobody waits longer than a second for it.
+    /// </summary>
+    static string NameOf(HidDevice d)
+    {
+        var key = ((ushort)d.VendorID, (ushort)d.ProductID);
+        if (names.TryGetValue(key, out var n)) return n;
+        names[key] = "";
+        var ask = Task.Run(() => { try { return names[key] = d.GetProductName() ?? ""; } catch { return ""; } });
+        return ask.Wait(1000) ? ask.Result : "";
+    }
+
+    /// <summary>For the self-test: how long a device InputFX drives takes to tell its name. A long time means it has stopped answering.</summary>
+    internal static IEnumerable<string> AnswerTimes() =>
+        DeviceList.Local.GetHidDevices().Where(d => Lookup((ushort)d.VendorID, (ushort)d.ProductID) != null).GroupBy(d => (d.VendorID, d.ProductID)).AsParallel().AsOrdered().WithDegreeOfParallelism(4).Select(g =>
+        {
+            var sw = Stopwatch.StartNew(); string how = "answers"; try { g.First().GetProductName(); } catch (Exception e) { how = "NO ANSWER (" + e.Message + ")"; }
+            return $"{g.Key.VendorID:X4}:{g.Key.ProductID:X4} {how}, {sw.Elapsed.TotalSeconds:F1} s";
+        }).ToList();
+
     /// <summary>All keyboards and mice currently plugged in.</summary>
     public static List<SeenDevice> Scan()
     {
@@ -44,9 +67,8 @@ public static class DeviceCatalog
             catch { continue; }
             if (!kb && !mouse) continue;
             var key = ((ushort)d.VendorID, (ushort)d.ProductID);
-            string name = "";
-            try { name = d.GetProductName(); } catch { }
             found.TryGetValue(key, out var cur);
+            string name = Lookup(key.Item1, key.Item2) != null || !string.IsNullOrWhiteSpace(cur.name) ? "" : NameOf(d);
             found[key] = (cur.kb || kb, cur.mouse || mouse, string.IsNullOrWhiteSpace(cur.name) ? name : cur.name);
         }
         var res = new List<SeenDevice>();
@@ -57,7 +79,7 @@ public static class DeviceCatalog
             string kind = known?.kind ?? (kv.Value.kb && !kv.Value.mouse ? "Keyboard" : kv.Value.mouse && !kv.Value.kb ? "Mouse" : "Keyboard + mouse");
             string name = known?.name ?? (string.IsNullOrWhiteSpace(kv.Value.name) ? "Unnamed HID device" : kv.Value.name);
             res.Add(new SeenDevice(kind, vid, pid, name,
-                known != null ? "Full support: lights on the device, plus everything else" : "Works with: screen effects, remaps, macros, auto clicker, games on screen. Lights on the device itself are not supported yet.",
+                known != null ? "Full support: lights on the device, plus everything else" : "Works with: screen effects, remaps, macros, auto clicker, games on screen. For lights on the device itself, turn on RGB sync: OpenRGB knows hundreds of models.",
                 known != null));
         }
         return res.OrderByDescending(x => x.FullSupport).ThenBy(x => x.Kind).ToList();
@@ -68,7 +90,7 @@ public static class DeviceCatalog
         var sb = new StringBuilder();
         sb.AppendLine("InputFX device report");
         sb.AppendLine("Windows: " + Environment.OSVersion.VersionString);
-        foreach (var d in devs) sb.AppendLine($"- {d.Kind}: {d.Name}  VID {d.Vid:X4} PID {d.Pid:X4}  [{(d.FullSupport ? "supported" : "not supported yet")}]");
+        foreach (var d in devs) sb.AppendLine($"- {d.Kind}: {d.Name}  VID {d.Vid:X4} PID {d.Pid:X4}  [{(d.FullSupport ? "supported" : "through OpenRGB or not yet")}]");
         return sb.ToString();
     }
 }
@@ -98,7 +120,9 @@ public sealed class DeviceWizard : Window
         bar.Children.Add(B("Rescan", Rescan));
         bar.Children.Add(B("Test keyboard lights", TestKeyboard));
         bar.Children.Add(B("Test mouse lights", TestMouse));
-        bar.Children.Add(B("Copy device report", () => { Clipboard.SetText(DeviceCatalog.Report(devices)); status.Text = "Copied. Paste it into a GitHub issue to ask for support for your device."; }));
+        bar.Children.Add(B("Calibrate keyboard", host.CalibrateKeyboard));
+        bar.Children.Add(B("Calibrate mouse", host.CalibrateMouse));
+        bar.Children.Add(B("Copy device report", () => { try { Clipboard.SetText(DeviceCatalog.Report(devices)); } catch { status.Text = "The clipboard is busy. Try again."; return; } status.Text = "Copied. Paste it into a GitHub issue to ask for support for your device."; }));
         var done = B("Done", () => { host.Config.WizardDone = true; ConfigStore.Save(host.Config); Close(); });
         bar.Children.Add(done);
         DockPanel.SetDock(bar, Dock.Bottom); root.Children.Add(bar);
@@ -113,9 +137,16 @@ public sealed class DeviceWizard : Window
 
     void OnChanged(object? s, DeviceListChangedEventArgs e) => Dispatcher.BeginInvoke(Rescan);
 
-    void Rescan()
+    bool scanning, again;
+    async void Rescan()
     {
-        devices = DeviceCatalog.Scan();
+        if (scanning) { again = true; return; } // plugging in one device raises several of these
+        scanning = true;
+        if (devices.Count == 0) status.Text = "Looking for your devices…";
+        var (seen, warn) = await Task.Run(() => (DeviceCatalog.Scan(), new[] { "OemDrv", "Gaming Mouse 3.0" }.Where(n => Process.GetProcessesByName(n).Length > 0).ToList()));
+        scanning = false;
+        if (again) { again = false; Rescan(); return; }
+        devices = seen;
         list.Children.Clear();
         foreach (var d in devices)
         {
@@ -130,8 +161,6 @@ public sealed class DeviceWizard : Window
             card.Child = sp; list.Children.Add(card);
         }
         if (devices.Count == 0) list.Children.Add(new TextBlock { Text = "No keyboard or mouse found. Plug one in and it appears here on its own.", Foreground = Brushes.Gray });
-        var warn = new List<string>();
-        foreach (var n in new[] { "OemDrv", "Gaming Mouse 3.0" }) if (Process.GetProcessesByName(n).Length > 0) warn.Add(n);
         status.Text = warn.Count > 0 ? "Heads up: the vendor app (" + string.Join(", ", warn) + ") is running. Close it before using the lights, because two programs cannot control the same device." : "";
     }
 
@@ -155,6 +184,7 @@ public sealed class DeviceWizard : Window
     async void TestMouse()
     {
         if (!devices.Any(d => d.Kind == "Mouse" && d.FullSupport)) { status.Text = "No supported mouse found. Screen effects work with any mouse."; return; }
+        if (host.MouseJoins) { status.Text = "The mouse is part of the RGB sync right now, so it already shows live colors."; return; }
         status.Text = "Mouse test: switching to live mode (about 4 seconds), then 4 flashes. Takes about 10 seconds.";
         host.Mouse.Enable(false);
         int v = host.Config.LastMouseVariant;

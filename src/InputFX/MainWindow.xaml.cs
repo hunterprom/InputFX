@@ -37,17 +37,56 @@ public partial class MainWindow : Window
         PulseStyleBox.ItemsSource = MouseLive.ZoneStyles.Select(x => new { x.Tag, x.Name }).ToList();
         MouseVarBox.ItemsSource = HwLab.MouseVariants.Select(v => v.Note.Length > 0 ? $"{v.Name}  ({v.Note})" : v.Name).ToList();
         MouseVarBox.SelectedIndex = 0;
-        host.Engine.ProfileChanged += _ => Dispatcher.BeginInvoke(RefreshAll);
-        host.Engine.EnabledChanged += _ => Dispatcher.BeginInvoke(RefreshHeader);
+        host.Engine.ProfileChanged += OnProfile;
+        host.Engine.EnabledChanged += OnEnabled;
+        SyncHost.Content = sync = new SyncView(host);
         statusTimer.Tick += (_, _) => UpdateStatus();
         statusTimer.Start();
         Loaded += (_, _) => RefreshAll();
+        PreviewMouseWheel += WheelScrollsPage;
+    }
+
+    /// <summary>Scrolling the page must never change a closed dropdown the pointer happens to pass over.</summary>
+    void WheelScrollsPage(object s, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        for (var d = e.OriginalSource as DependencyObject; d != null && d is not Window; d = d is System.Windows.Media.Visual ? System.Windows.Media.VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
+        {
+            if (d is not ComboBox { IsDropDownOpen: false } box) continue;
+            e.Handled = true;
+            (System.Windows.Media.VisualTreeHelper.GetParent(box) as UIElement)?.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta) { RoutedEvent = MouseWheelEvent, Source = box });
+            return;
+        }
+    }
+
+    readonly SyncView sync;
+    void OnProfile(Profile p) => Dispatcher.BeginInvoke(RefreshAll);
+    void OnEnabled(bool on) => Dispatcher.BeginInvoke(RefreshHeader);
+
+    protected override void OnClosed(EventArgs e)
+    {
+        // background mode closes the window for real: let go of everything so its memory is freed
+        host.Engine.ProfileChanged -= OnProfile; host.Engine.EnabledChanged -= OnEnabled;
+        if (captureHandler != null) { host.Engine.Pressed -= captureHandler; captureHandler = null; }
+        statusTimer.Stop(); sync.Detach();
+        base.OnClosed(e);
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
+        CommitEdits();
         if (!ForceClose) { e.Cancel = true; Hide(); }
         base.OnClosing(e);
+    }
+
+    /// <summary>Takes over what is still being typed in a table or box.</summary>
+    void CommitEdits()
+    {
+        try
+        {
+            foreach (var g in new[] { RemapGrid, AutoGrid, AlertGrid }) g.CommitEdit(DataGridEditingUnit.Row, true);
+            AppsBox_LostFocus(this, new RoutedEventArgs()); ExtraGames_LostFocus(this, new RoutedEventArgs());
+        }
+        catch (Exception e) { Log.Write("commit: " + e.Message); }
     }
 
     // ---------------------------------------------------------------- refresh
@@ -95,15 +134,14 @@ public partial class MainWindow : Window
         loading = false;
     }
 
-    static readonly double[] SpeedFactor = { 0.35, 0.6, 1.0, 1.5, 2.2 };
-
     void UpdateStatus()
     {
-        if (!IsVisible) return;
-        GuardStatus.Text = host.Guard.Check() ? "Locked right now: " + host.Guard.Reason : "Ready: no game detected.";
+        if (!IsVisible || WindowState == WindowState.Minimized) return;
+        if (GuardStatus.IsVisible) Task.Run(host.Guard.Check); // looks at every program, so not on this thread; shown on the next tick
+        GuardStatus.Text = host.Guard.Locked ? "Locked right now: " + host.Guard.Reason : "Ready: no game detected.";
         GuardStatus.Foreground = host.Guard.Locked ? System.Windows.Media.Brushes.DarkRed : System.Windows.Media.Brushes.SeaGreen;
-        Preview.HwSpeedFactor = SpeedFactor[Math.Clamp(Current.Keyboard.HwSpeed, 0, 4)];
-        MouseLiveStatus.Text = (Current.Mouse.ClickPulse || Current.Mouse.AudioReactive) ? "Mouse live mode: " + host.Mouse.Status : "";
+        Preview.HwSpeedFactor = HwSim.SpeedFactor[Math.Clamp(Current.Keyboard.HwSpeed, 0, 4)];
+        MouseLiveStatus.Text = host.MouseJoins ? "The mouse is part of the RGB sync." : (Current.Mouse.ClickPulse || Current.Mouse.AudioReactive) ? "Mouse live mode: " + host.Mouse.Status : "";
         AudioStatus.Text = Current.Keyboard.AudioEnabled ? "Audio: " + AudioAnalyzer.Instance.Status : "";
         if (host.Games.Current is Game cg)
         {
@@ -115,8 +153,7 @@ public partial class MainWindow : Window
         KbStatus.Text = !Current.Keyboard.Enabled ? "Keyboard streaming is off."
             : s.Connected ? $"Keyboard connected · {s.Frames} frames sent · last frame {s.LastFrameMs:F0} ms"
             : "Keyboard: " + (string.IsNullOrEmpty(s.Message) ? "starting…" : s.Message);
-        var pr = Process.GetCurrentProcess();
-        FootText.Text = $"Memory {pr.WorkingSet64 / 1048576} MB  ·  Config: {ConfigStore.FilePath}";
+        FootText.Text = $"Memory {Environment.WorkingSet / 1048576} MB  ·  Config: {ConfigStore.FilePath}";
     }
 
     // ---------------------------------------------------------------- header
@@ -156,7 +193,9 @@ public partial class MainWindow : Window
         var name = Prompt("Rename profile", "New name:", Current.Name);
         if (name == null || name == Current.Name) return;
         if (Config.Profiles.Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) { MessageBox.Show(this, "A profile with that name exists."); return; }
-        Current.Name = name; Config.ActiveProfile = name;
+        if (Config.ActiveProfile == Current.Name) Config.ActiveProfile = name;
+        foreach (var r in Config.Profiles.SelectMany(p => p.Remaps)) if (r.Action == "Profile" && r.Target == Current.Name) r.Target = name;
+        Current.Name = name;
         ConfigStore.Save(Config);
         RefreshAll();
     }
@@ -166,7 +205,7 @@ public partial class MainWindow : Window
         if (Config.Profiles.Count <= 1) { MessageBox.Show(this, "You need at least one profile."); return; }
         if (MessageBox.Show(this, $"Delete profile '{Current.Name}'?", "InputFX", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         var del = Current;
-        var next = Config.Profiles.First(p => p != del && p.IsDefault) ?? Config.Profiles.First(p => p != del);
+        var next = Config.Profiles.FirstOrDefault(p => p != del && p.IsDefault) ?? Config.Profiles.First(p => p != del);
         host.Engine.SetActive(next.Name);
         Config.Profiles.Remove(del);
         if (!Config.Profiles.Any(p => p.IsDefault)) Config.Profiles[0].IsDefault = true;
@@ -229,7 +268,7 @@ public partial class MainWindow : Window
         var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
         t.Tick += (_, _) =>
         {
-            if (i < keys.Length) host.Lights.Press(keys[i++]);
+            if (i < keys.Length) host.Lights.Scene.Press(new InputEvt(InputKind.Key, keys[i++], "", false, 0, 0));
             else { t.Stop(); host.ApplyKeyboard(Current); }
         };
         t.Start();
@@ -246,8 +285,8 @@ public partial class MainWindow : Window
         var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1300) };
         t.Tick += (_, _) =>
         {
-            if (i < keys.Length) { host.Lights.Press(keys[i]); LabStatus.Text = $"LED test: {names[i]} should flash white…"; i++; }
-            else { t.Stop(); LabStatus.Text = "LED test finished. If a different key flashed, tell me which."; host.ApplyKeyboard(Current); }
+            if (i < keys.Length) { host.Lights.Scene.Press(new InputEvt(InputKind.Key, keys[i], "", false, 0, 0)); LabStatus.Text = $"LED test: {names[i]} should flash white…"; i++; }
+            else { t.Stop(); LabStatus.Text = "LED test finished. If a different key flashed, press Calibrate keys."; host.ApplyKeyboard(Current); }
         };
         t.Start();
     }
@@ -305,27 +344,27 @@ public partial class MainWindow : Window
         Current.Keyboard.Enabled = false;
         Current.Keyboard.HwMode = m.Id;
         UseStreamBox.IsChecked = false;
-        host.Lights.Configure(new KeyboardHw { Enabled = false });
         LabStatus.Text = $"Writing mode {m.Id} ({m.Name}) to the keyboard…";
-        var kb = Current.Keyboard;
-        host.WriteKeyboardMode(m.Id, kb.HwSpeed, kb.HwBrightness, kb.HwColorChosen ? kb.HwColor : null, kb.HwColorChosen ? kb.HwColourful : null);
+        Config.LastKbSig = "";
+        host.ApplyKeyboard(Current);
     }
 
-    async void KbRestore_Click(object s, RoutedEventArgs e)
+    void KbRestore_Click(object s, RoutedEventArgs e)
     {
         if (VendorAppRunning(out var w) && w == "OemDrv") { LabStatus.Text = "Close the EXCALIBUR Software app first."; return; }
         Current.Keyboard.UseHwMode = true; Current.Keyboard.Enabled = false; Current.Keyboard.HwMode = 11;
         UseStreamBox.IsChecked = false;
-        host.Lights.Configure(new KeyboardHw { Enabled = false });
+        Current.Keyboard.HwSpeed = 4; Current.Keyboard.HwBrightness = 4; Current.Keyboard.HwColorChosen = false;
         LabStatus.Text = "Restoring original mode…";
-        host.WriteKeyboardMode(11, 4, 4);
+        Config.LastKbSig = "";
+        host.ApplyKeyboard(Current);
+        Tabs.DataContext = null; Tabs.DataContext = Current;
         KbModeList.SelectedItem = KbModes.All[KbModes.IndexOf(11)];
-        await Task.CompletedTask;
     }
 
     public void SelectTab(int i) { if (i >= 0 && i < Tabs.Items.Count) Tabs.SelectedIndex = i; }
     public void SetLabStatus(string m) => Dispatcher.BeginInvoke(() => LabStatus.Text = m);
-    public void NotePress(InputEvt e) { if (e.Kind == InputKind.Key && !e.Repeat && IsVisible) Preview.Press(e.Vk); }
+    public void NotePress(InputEvt e) { if (e.Kind == InputKind.Key && !e.Repeat && IsVisible) Preview.Press(e); }
 
     async void MouseVar_Click(object s, RoutedEventArgs e)
     {
@@ -334,9 +373,9 @@ public partial class MainWindow : Window
         LabStatus.Text = "Writing to the mouse… don't unplug it.";
         MouseProg.Value = 0;
         var prog = new Progress<int>(v => MouseProg.Value = v);
-        var res = await HwLab.ApplyMouseVariant(idx, prog, Current.Mouse.LightSpeed);
-        if (res.Contains("written")) Config.LastMouseVariant = idx;
-        LabStatus.Text = res;
+        var btn = s as Button; if (btn != null) btn.IsEnabled = false;
+        MouseNote.Text = LabStatus.Text = await host.WriteMouse(idx, Current.Mouse.LightSpeed, prog);
+        if (btn != null) btn.IsEnabled = true;
     }
 
     // ---------------------------------------------------------------- remaps
@@ -421,6 +460,7 @@ public partial class MainWindow : Window
     void IsDefault_Click(object s, RoutedEventArgs e)
     {
         foreach (var p in Config.Profiles) p.IsDefault = p == Current;
+        Config.ActiveProfile = Current.Name;
         Tabs.DataContext = null; Tabs.DataContext = Current;
     }
 
@@ -442,15 +482,19 @@ public partial class MainWindow : Window
 
     async void MousePulseTest_Click(object s, RoutedEventArgs e)
     {
+        if (host.MouseJoins) { MouseNote.Text = "The mouse is part of the RGB sync right now. Turn that off in the RGB sync tab to use the pulse."; return; }
         MouseNote.Text = "Watch the mouse…";
         int v = Config.LastMouseVariant;
         var st = Current.Mouse;
+        host.Mouse.Enable(false);
         MouseNote.Text = await Task.Run(() => MouseLive.Test(v, st));
+        host.ApplyMouseNow();
     }
 
     void ExtraGames_LostFocus(object s, RoutedEventArgs e)
     {
         var list = ExtraGamesBox.Text.Split(new[] { '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        if (loading || list.SequenceEqual(Config.ExtraGameApps)) return;
         Config.ExtraGameApps.Clear(); Config.ExtraGameApps.AddRange(list);
     }
 
@@ -465,12 +509,10 @@ public partial class MainWindow : Window
     {
         if (VendorAppRunning(out var w) && w == "Gaming Mouse 3.0") { MouseNote.Text = "Close the Gaming Mouse app first."; return; }
         if (MessageBox.Show(this, "Re-write the mouse settings (about 5 seconds)?\n\nUse this if the mouse buttons stopped clicking. It does the same as pressing Apply in the mouse's own app.", "InputFX", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
-        host.Mouse.Enable(false);
         MouseProg.Value = 0;
         MouseNote.Text = "Writing to the mouse… don't unplug it.";
         var prog = new Progress<int>(v => MouseProg.Value = v);
-        MouseNote.Text = await HwLab.ApplyMouseVariant(Config.LastMouseVariant, prog, Current.Mouse.LightSpeed);
-        host.ApplyMouseNow();
+        MouseNote.Text = await host.WriteMouse(Config.LastMouseVariant, Current.Mouse.LightSpeed, prog);
     }
 
     /// <summary>Opens the Windows colour dialog and returns "#RRGGBB", or null if cancelled.</summary>
@@ -493,10 +535,12 @@ public partial class MainWindow : Window
     }
 
     void Devices_Click(object s, RoutedEventArgs e) => host.ShowDevices();
+    void CalKeys_Click(object s, RoutedEventArgs e) => host.CalibrateKeyboard();
+    void CalMouse_Click(object s, RoutedEventArgs e) => host.CalibrateMouse();
 
     void Eco_Click(object s, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "Turn on background mode?\n\nEffects, keyboard and mouse lights, audio and games pause so InputFX uses almost no power. Your remaps, macros and the auto clicker keep working. This window closes; use the tray icon to turn it off again.", "InputFX", MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK) host.SetEco(true);
+        host.SetBackground(true);
     }
 
     // ---------------------------------------------------------------- games

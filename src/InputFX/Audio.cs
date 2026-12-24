@@ -14,51 +14,66 @@ public sealed class AudioAnalyzer : IDisposable
     readonly object gate = new();
     Thread? worker;
     volatile bool running;
+    volatile int generation;
+    long lastData;
+    string deviceId = "";
+    readonly object ctl = new();
     public string Status { get; private set; } = "off";
 
     // results
     readonly double[] bands = new double[19];
     double level, bass;
-    volatile bool beatPending;
+    int beats;
     readonly double[] peak = new double[19];
     double bassAvg;
     DateTime lastBeat = DateTime.MinValue;
     int refs;
 
-    public void Acquire() { if (Interlocked.Increment(ref refs) == 1) Start(); }
-    public void Release() { if (Interlocked.Decrement(ref refs) <= 0) { refs = 0; Stop(); } }
+    public void Acquire() { lock (ctl) if (++refs == 1) Start(); }
+    public void Release() { lock (ctl) if (--refs <= 0) { refs = 0; Stop(); } }
 
     void Start()
     {
         if (running) return;
-        try
-        {
-            cap = new WasapiLoopbackCapture();
-            cap.DataAvailable += OnData;
-            cap.RecordingStopped += (_, _) => { };
-            fmtChannels = cap.WaveFormat.Channels; sampleRate = cap.WaveFormat.SampleRate; bits = cap.WaveFormat.BitsPerSample; isFloat = cap.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat || cap.WaveFormat.Encoding == WaveFormatEncoding.Extensible;
-            cap.StartRecording();
-            running = true;
-            worker = new Thread(Analyze) { IsBackground = true, Name = "audio-fft" };
-            worker.Start();
-            Status = $"listening ({sampleRate} Hz)";
-            Log.Write("audio loopback started " + sampleRate);
-        }
-        catch (Exception e) { Status = "audio unavailable: " + e.Message; Log.Write("audio start: " + e.Message); running = false; }
+        running = true;
+        int gen = ++generation;
+        worker = new Thread(() => Analyze(gen)) { IsBackground = true, Name = "audio-fft" };
+        worker.Start();
     }
 
     void Stop()
     {
-        running = false;
-        try { cap?.StopRecording(); cap?.Dispose(); } catch { }
-        cap = null; Status = "off";
+        running = false; generation++;
+        Status = "off";
     }
+
+    static string DefaultDevice() { try { using var en = new MMDeviceEnumerator(); using var d = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia); return d.ID; } catch { return ""; } }
+
+    bool OpenCapture()
+    {
+        try
+        {
+            deviceId = DefaultDevice();
+            var c = new WasapiLoopbackCapture();
+            fmtChannels = c.WaveFormat.Channels; sampleRate = c.WaveFormat.SampleRate; bits = c.WaveFormat.BitsPerSample; isFloat = c.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat || c.WaveFormat.Encoding == WaveFormatEncoding.Extensible;
+            c.DataAvailable += OnData;
+            c.StartRecording();
+            cap = c;
+            Status = $"listening ({sampleRate} Hz)";
+            Log.Write("audio loopback started " + sampleRate);
+            return true;
+        }
+        catch (Exception e) { if (!Status.StartsWith("audio unavailable")) Log.Write("audio start: " + e.Message); Status = "audio unavailable: " + e.Message; return false; }
+    }
+
+    void CloseCapture() { var c = cap; cap = null; try { c?.StopRecording(); c?.Dispose(); } catch { } }
 
     int fmtChannels = 2, sampleRate = 48000, bits = 32; bool isFloat = true;
 
     void OnData(object? s, WaveInEventArgs e)
     {
         int bytesPer = bits / 8, frame = bytesPer * fmtChannels;
+        lastData = Environment.TickCount64;
         lock (gate)
         {
             for (int i = 0; i + frame <= e.BytesRecorded; i += frame)
@@ -75,21 +90,34 @@ public sealed class AudioAnalyzer : IDisposable
         }
     }
 
-    void Analyze()
+    /// <summary>Owns the capture: opens it, follows the default speakers when they change, and tries again when there is no sound device yet.</summary>
+    void Analyze(int gen)
     {
         const int N = 1024;
         var re = new double[N]; var im = new double[N];
         var win = new double[N];
         for (int i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (N - 1));
-        // log-spaced band edges 40 Hz .. 14 kHz
         var edges = new int[20];
-        for (int b = 0; b <= 19; b++) edges[b] = Math.Max(1, (int)(40 * Math.Pow(14000.0 / 40, b / 19.0) * N / sampleRate));
-        for (int b = 1; b <= 19; b++) if (edges[b] <= edges[b - 1]) edges[b] = edges[b - 1] + 1;
-        while (running)
+        void Edges() // log-spaced band edges 40 Hz .. 14 kHz
+        {
+            for (int b = 0; b <= 19; b++) edges[b] = Math.Max(1, (int)(40 * Math.Pow(14000.0 / 40, b / 19.0) * N / sampleRate));
+            for (int b = 1; b <= 19; b++) if (edges[b] <= edges[b - 1]) edges[b] = edges[b - 1] + 1;
+        }
+        Edges();
+        long nextLook = 0;
+        while (generation == gen)
         {
             Thread.Sleep(22);
+            long tick = Environment.TickCount64;
+            if (tick >= nextLook)
+            {
+                nextLook = tick + 2500;
+                if (cap != null && (cap.CaptureState == CaptureState.Stopped || DefaultDevice() != deviceId)) CloseCapture();
+                if (cap == null && OpenCapture()) Edges();
+            }
+            bool silent = tick - lastData > 120; // Windows sends nothing at all while nothing plays
             lock (gate)
-                for (int i = 0; i < N; i++) { re[i] = ring[(ringPos - N + i + ring.Length * 2) % ring.Length] * win[i]; im[i] = 0; }
+                for (int i = 0; i < N; i++) { re[i] = silent ? 0 : ring[(ringPos - N + i + ring.Length * 2) % ring.Length] * win[i]; im[i] = 0; }
             Fft(re, im);
             double rms = 0;
             for (int b = 0; b < 19; b++)
@@ -107,8 +135,10 @@ public sealed class AudioAnalyzer : IDisposable
             double bn = (bands[0] + bands[1] + bands[2]) / 3;
             bass = bn;
             bassAvg = bassAvg * 0.93 + bn * 0.07;
-            if (bn > 0.35 && bn > bassAvg * 1.35 && (DateTime.UtcNow - lastBeat).TotalMilliseconds > 220) { lastBeat = DateTime.UtcNow; beatPending = true; }
+            if (bn > 0.35 && bn > bassAvg * 1.35 && (DateTime.UtcNow - lastBeat).TotalMilliseconds > 220) { lastBeat = DateTime.UtcNow; Interlocked.Increment(ref beats); }
         }
+        CloseCapture();
+        if (generation == gen + 1) { Array.Clear(bands); level = bass = 0; }
     }
 
     static void Fft(double[] re, double[] im)
@@ -143,11 +173,10 @@ public sealed class AudioAnalyzer : IDisposable
 
     public AudioFrame Snapshot()
     {
-        var f = new AudioFrame { Level = level, Bass = bass };
+        var f = new AudioFrame { Level = level, Bass = bass, Beats = Volatile.Read(ref beats) };
         Array.Copy(bands, f.Bands, 19);
-        if (beatPending) { f.Beat = true; beatPending = false; }
         return f;
     }
 
-    public void Dispose() => Stop();
+    public void Dispose() { lock (ctl) Stop(); }
 }

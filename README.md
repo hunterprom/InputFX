@@ -2,7 +2,7 @@
 
 A small Windows tray app that makes your keyboard and mouse feel alive: particle explosions on screen for every key press and click, lighting on the keyboard and mouse themselves, key remapping, macros, per-app profiles, music-reactive lights and a few tiny games played on the keyboard's LEDs.
 
-InputFX runs fully offline. It makes no network connections, has no telemetry and never checks for updates on its own.
+InputFX has no account, no telemetry and never checks for updates. It only uses the network when you turn on **RGB sync**: then it talks to OpenRGB on your own PC and to the room lights you add on your own home network, never to the internet.
 
 ![Screen explosion settings](docs/screenshots/screen-explosion.png)
 
@@ -15,25 +15,32 @@ InputFX runs fully offline. It makes no network connections, has no telemetry an
 - **Screen explosions**: six burst styles (Explosion, Fireworks, Sparks, Confetti, Shockwave, Pixels) and six color modes, at the cursor, the text caret, the window center or a random spot, with an optional synthesized sound.
 - **Keyboard lighting** (supported keyboards): per-key bursts from the key you press, calm backgrounds, typing-rhythm glow, a slowly growing "garden", music-reactive bars, and the keyboard's own 21 built-in modes with speed and brightness.
 - **Mouse lighting** (supported mice): the mouse's 14 built-in backlight modes, plus a live click pulse in 14 shapes (Flash, Glow, Double, Strobe, Heartbeat and more) and music breathing.
+- **RGB sync**: fans, strips, motherboard, graphics card, memory, other keyboards, mice and headsets (through [OpenRGB](https://openrgb.org/)) plus WLED and Govee room lights show the same picture as the keyboard at the same moment. A burst starts under your key and appears at the same place on every other light.
+- **Calibration**: InputFX blinks one light after the other and you press the key that is lit, so effects land on the right key on any keyboard whose lights it can reach. The mouse check shows which buttons arrive and learns which light zone is left and right.
 - **Remapping and macros**: remap any key or the mouse's middle and side buttons to another key, text, a program, a macro or a profile switch. Macros are short scripts (press, down, up, text, delay, click, run) that run once, while held, or toggled.
 - **Per-app profiles**: every profile has its own effects, lighting, remaps and macros, and switches automatically when a listed app comes to the front.
 - **Alerts as light**: a flashing taskbar button, low battery or a CPU running hot pulses the keyboard in a color you recognize.
 - **Cross-device ripples**: a click sends a wave down to the keyboard, a key press sends one up to the cursor.
 - **Seven mini-games on the keyboard LEDs**: Snake, Flappy Bird, Pong, Breakout, Dino Run, Pac-Man and Doom-lite, mirrored in a larger window on screen.
 - **Auto tools**: an auto clicker and auto key with a hotkey, speed and limit, protected by the game safety lock below.
-- **Background mode**: one click pauses overlays, lighting, audio capture and games while remaps, macros and auto tools keep working at almost no power cost.
+- **Background mode**: one click closes the window and keeps everything running: lights, music, effects, remaps and macros. Resting the lights meanwhile is an option in Settings. InputFX always opens its window the next time you start it.
+- **Light on your PC**: screen effects are drawn by the graphics card on their own thread. While a full-screen game runs, InputFX draws no screen effects and updates graphics card lights only every two seconds.
 - **Panic key**: Ctrl+Alt+Shift+F12 instantly pauses everything.
 
 ## Supported devices
 
-Every keyboard and mouse works with the screen effects, remapping, macros, profiles, auto tools and the on-screen game view. Lighting on the device itself needs a device whose protocol InputFX knows:
+Every keyboard and mouse works with the screen effects, remapping, macros, profiles, auto tools and the on-screen game view. Lighting on the device itself needs a device whose protocol InputFX knows, or one that OpenRGB supports:
 
 | Device | USB ID | On-device lighting |
 | --- | --- | --- |
 | EXCALIBUR / White Shark K916 keyboard (SINOWEALTH) | 258A:019D | Yes: per-key streaming, built-in modes, games |
 | EXCALIBUR keyboard, wireless dongle (SINOWEALTH) | 258A:0150 | Detected as supported |
 | Galahad GM-5007 "USB GAMING MOUSE" | 30FA:1440 | Yes: built-in modes, live click pulse |
+| Anything OpenRGB can set live (its "Direct" mode) | | Yes, with RGB sync: same picture, calibration for keyboards |
+| WLED strips, Govee lights with "LAN Control" on | | Yes, with RGB sync |
 | Any other keyboard or mouse | | No: screen effects, remaps, macros, auto tools, games on screen |
+
+InputFX skips OpenRGB devices that can only change color by saving to their own memory, because live effects would wear that memory out. Fan and strip headers cannot report their size: enter the number of lights once in the RGB sync tab.
 
 **Your device isn't listed?** Open InputFX, go to **My devices**, press **Copy device report**, then [open a device support request](../../issues/new?template=device-support.yml) and paste it in. The report holds only the device names, USB IDs and your Windows version.
 
@@ -62,7 +69,8 @@ Command-line options:
 
 - `--minimized` starts in the tray.
 - `--tab N` opens the settings window on tab N.
-- `--selftest` runs headless checks (games, burst styles, mouse pulse shapes, audio, device scan) and writes `selftest.txt` next to the settings.
+- `--perf` measures the speed of effects, lights and checks, outside the visible screen, and writes `perf.txt` next to the settings.
+- `--selftest` runs headless checks (games, burst styles, mouse pulse shapes, audio, device scan, remaps, calibration, and RGB sync against a simulated OpenRGB server and WLED strip) and writes `selftest.txt` next to the settings.
 
 ## Build from source
 

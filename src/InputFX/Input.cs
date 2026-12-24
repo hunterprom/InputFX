@@ -80,6 +80,43 @@ public static class Keys
     public static string Friendly(string? s) => string.IsNullOrWhiteSpace(s) ? "?" : s;
 }
 
+/// <summary>
+/// Where a key physically sits, whatever language or layout is active. Windows reports letters by meaning (Z and Y swap on a German
+/// layout), but the scan code always names the same place on the keyboard, so lights and calibration use that.
+/// </summary>
+public static class PhysicalKey
+{
+    public const int NumEnter = 0xFD;
+    static readonly int[] Plain = new int[0x60], Extended = new int[0x60];
+
+    static PhysicalKey()
+    {
+        void Row(int start, string keys) { for (int i = 0; i < keys.Length; i++) Plain[start + i] = keys[i]; }
+        Row(0x02, "1234567890"); Row(0x10, "QWERTYUIOP"); Row(0x1E, "ASDFGHJKL"); Row(0x2C, "ZXCVBNM");
+        foreach (var (sc, vk) in new[]
+        {
+            (0x01, 0x1B), (0x0C, 0xBD), (0x0D, 0xBB), (0x0E, 0x08), (0x0F, 0x09), (0x1A, 0xDB), (0x1B, 0xDD), (0x1C, 0x0D), (0x1D, 0xA2), (0x27, 0xBA), (0x28, 0xDE),
+            (0x29, 0xC0), (0x2A, 0xA0), (0x2B, 0xDC), (0x33, 0xBC), (0x34, 0xBE), (0x35, 0xBF), (0x36, 0xA1), (0x37, 0x6A), (0x38, 0xA4), (0x39, 0x20), (0x3A, 0x14),
+            (0x45, 0x13), (0x46, 0x91), (0x47, 0x67), (0x48, 0x68), (0x49, 0x69), (0x4A, 0x6D), (0x4B, 0x64), (0x4C, 0x65), (0x4D, 0x66), (0x4E, 0x6B), (0x4F, 0x61),
+            (0x50, 0x62), (0x51, 0x63), (0x52, 0x60), (0x53, 0x6E), (0x56, 0xE2), (0x57, 0x7A), (0x58, 0x7B),
+        }) Plain[sc] = vk;
+        for (int i = 0; i < 10; i++) Plain[0x3B + i] = 0x70 + i; // F1..F10
+        foreach (var (sc, vk) in new[]
+        {
+            (0x1C, NumEnter), (0x1D, 0xA3), (0x35, 0x6F), (0x36, 0xA1), (0x37, 0x2C), (0x38, 0xA5), (0x45, 0x90), (0x47, 0x24), (0x48, 0x26), (0x49, 0x21), (0x4B, 0x25), (0x4D, 0x27),
+            (0x4F, 0x23), (0x50, 0x28), (0x51, 0x22), (0x52, 0x2D), (0x53, 0x2E), (0x5B, 0x5B), (0x5C, 0x5C), (0x5D, 0x5D),
+        }) Extended[sc] = vk;
+    }
+
+    /// <summary>The US-layout key code of that physical key, or the reported code when the place is unknown (media keys, remote input).</summary>
+    public static int Of(int vk, int scan, bool ext)
+    {
+        if (scan <= 0 || scan >= 0x60) return vk;
+        int p = (ext ? Extended : Plain)[scan];
+        return p != 0 ? p : vk;
+    }
+}
+
 public static class Injector
 {
     public static readonly UIntPtr Marker = (UIntPtr)0x49465831;
@@ -167,6 +204,9 @@ public class MacroRunner
 {
     readonly Dictionary<string, CancellationTokenSource> running = new();
     readonly object gate = new();
+    /// <summary>True while repeating macros must stay off (game running).</summary>
+    public Func<bool>? Guard;
+    public Action<string>? Stopped;
 
     public bool IsRunning(string name) { lock (gate) return running.ContainsKey(name); }
 
@@ -189,10 +229,12 @@ public class MacroRunner
         var lines = m.Script.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToList();
         int loops = m.Mode == "Once" ? Math.Clamp(m.Repeat, 1, 10000) : int.MaxValue;
         var held = new List<IReadOnlyList<int>>();
+        var heldButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             for (int i = 0; i < loops && !ct.IsCancellationRequested; i++)
             {
+                if (i > 0 && Guard != null && Guard()) { Stopped?.Invoke($"Macro '{m.Name}' stopped: a game is running."); break; }
                 bool hadDelay = false;
                 foreach (var line in lines)
                 {
@@ -211,8 +253,8 @@ public class MacroRunner
                             if (int.TryParse(arg, out int ms)) ct.WaitHandle.WaitOne(Math.Clamp(ms, 0, 600000));
                             break;
                         case "click": Injector.MouseButton(arg, true); Injector.MouseButton(arg, false); break;
-                        case "mousedown": Injector.MouseButton(arg, true); break;
-                        case "mouseup": Injector.MouseButton(arg, false); break;
+                        case "mousedown": Injector.MouseButton(arg, true); heldButtons.Add(arg); break;
+                        case "mouseup": Injector.MouseButton(arg, false); heldButtons.Remove(arg); break;
                         case "wheel": if (int.TryParse(arg, out int n)) Injector.Wheel(n); break;
                         case "run": Injector.Run(arg); break;
                     }
@@ -221,6 +263,6 @@ public class MacroRunner
             }
         }
         catch (Exception e) { Log.Write("macro error: " + e.Message); }
-        finally { foreach (var c in held) Injector.Combo(c, false); }
+        finally { foreach (var c in held) Injector.Combo(c, false); foreach (var b in heldButtons) Injector.MouseButton(b, false); }
     }
 }

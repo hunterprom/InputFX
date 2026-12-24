@@ -44,7 +44,7 @@
             </StackPanel>
             <StackPanel Grid.Column="2" Orientation="Horizontal">
                 <Button Content="My devices" Click="Devices_Click"/>
-                <Button x:Name="EcoBtn" Content="Background mode" Click="Eco_Click" ToolTip="Pauses effects, lights, audio and games so InputFX uses almost no power. Remaps, macros and the auto clicker keep working. Closes this window."/>
+                <Button x:Name="EcoBtn" Content="Background mode" Click="Eco_Click" ToolTip="Closes this window and keeps everything running: lights, music, effects, remaps and macros. Click the tray icon to come back."/>
                 <TextBlock x:Name="StatusText" Style="{StaticResource Hint}" Margin="0,0,14,0" VerticalAlignment="Center"/>
                 <CheckBox x:Name="EnabledBox" Content="InputFX is ON" FontWeight="SemiBold" Checked="Enabled_Changed" Unchecked="Enabled_Changed" Margin="0"/>
             </StackPanel>
@@ -233,6 +233,7 @@
                                 <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                                     <Button Style="{StaticResource Primary}" Content="Test burst" Click="TestKb_Click"/>
                                     <Button Content="LED order test" Click="LedTest_Click"/>
+                                    <Button Content="Calibrate keys" Click="CalKeys_Click"/>
                                 </StackPanel>
                                 <TextBlock x:Name="KbStatus" Style="{StaticResource Hint}" Margin="0,8,0,0"/>
                             </StackPanel>
@@ -314,6 +315,7 @@
                                         <TextBlock x:Name="MouseLiveStatus" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
                                         <WrapPanel Margin="0,6,0,0">
                                             <Button Margin="0,0,8,6" Content="Test pulse (4 times)" Click="MousePulseTest_Click"/>
+                                            <Button Margin="0,0,8,6" Content="Calibrate mouse" Click="CalMouse_Click"/>
                                             <Button Margin="0,0,8,6" Content="Repair mouse buttons" Click="MouseRepair_Click" ToolTip="Re-writes the mouse settings from the saved profile. Use it if the mouse buttons stop clicking after live lighting."/>
                                         </WrapPanel>
                                     </StackPanel>
@@ -322,6 +324,11 @@
                         </Border>
                     </WrapPanel>
                 </ScrollViewer>
+            </TabItem>
+
+            <!-- ===================== RGB SYNC ===================== -->
+            <TabItem Header="RGB sync" Padding="12,6">
+                <ScrollViewer VerticalScrollBarVisibility="Auto"><ContentControl x:Name="SyncHost" HorizontalAlignment="Left"/></ScrollViewer>
             </TabItem>
 
             <!-- ===================== GAMES ===================== -->
@@ -496,7 +503,7 @@
                         <StackPanel>
                             <TextBlock Style="{StaticResource H}" Text="Use this profile automatically in these programs"/>
                             <CheckBox x:Name="AutoSwitchBox" Content="Switch profiles automatically when I change program" Checked="AutoSwitch_Changed" Unchecked="AutoSwitch_Changed"/>
-                            <CheckBox Content="This is the default profile (used when no other profile matches)" IsChecked="{Binding IsDefault}" Click="IsDefault_Click"/>
+                            <CheckBox Content="This is my normal profile (used when no program below matches)" IsChecked="{Binding IsDefault}" Click="IsDefault_Click"/>
                             <TextBlock Text="Program names, one per line (without .exe), e.g. valorant, chrome, code" Style="{StaticResource Hint}" Margin="0,10,0,4"/>
                             <TextBox x:Name="AppsBox" Height="110" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" LostFocus="AppsBox_LostFocus"/>
                             <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
@@ -516,8 +523,10 @@
                             <CheckBox x:Name="StartupBox" Content="Start InputFX when I sign in to Windows" Checked="Startup_Changed" Unchecked="Startup_Changed"/>
                             <Border x:Name="EcoCard" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
                                 <StackPanel>
-                                    <TextBlock Text="Keyboard lighting in background mode" FontWeight="SemiBold"/>
-                                    <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6" Text="When background mode is on, the keyboard goes back to one of its own built-in animations (no streaming, nothing running on the PC). Speed, brightness and color come from the built-in mode settings in the lights tab."/>
+                                    <TextBlock Text="Background mode" FontWeight="SemiBold"/>
+                                    <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6" Text="Background mode closes the window and keeps everything running. InputFX always opens normally the next time you start it."/>
+                                    <CheckBox Content="Rest the lights in background mode (saves the most power)" IsChecked="{Binding RestLightsInBackground}"/>
+                                    <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,6" Text="Only when resting: the keyboard goes back to this built-in animation and synced lights return to their own modes. Remaps and macros keep working."/>
                                     <ComboBox x:Name="EcoModeBox" Width="320" HorizontalAlignment="Left" DisplayMemberPath="Title" SelectedValuePath="Id" SelectedValue="{Binding EcoKbMode}"/>
                                 </StackPanel>
                             </Border>

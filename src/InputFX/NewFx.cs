@@ -19,7 +19,12 @@ public sealed class TypingMeter
 
     static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
-    public void Press()
+    readonly object gate = new();
+    double lastUpdate;
+
+    public void Press() { lock (gate) PressNow(); }
+
+    void PressNow()
     {
         double t = Now;
         if (t - lastPress < 0.45) Streak++; else Streak = 1;
@@ -30,9 +35,13 @@ public sealed class TypingMeter
     }
 
     /// <summary>Call once per rendered frame.</summary>
-    public void Update()
+    public void Update() { lock (gate) UpdateNow(); }
+
+    void UpdateNow()
     {
         double t = Now;
+        if (t - lastUpdate < 0.06) return; // several outputs draw the same picture; smooth only once
+        lastUpdate = t;
         var arr = stamps.ToArray();
         double rate = 0;
         if (arr.Length >= 2 && t - arr[^1] < 1.5) rate = (arr.Length - 1) / Math.Max(0.3, arr[^1] - arr[0]);
@@ -74,6 +83,11 @@ public sealed class Garden
 
     public void Press(KbLayout.KeyInfo k)
     {
+        lock (flies) PressNow(k);
+    }
+
+    void PressNow(KbLayout.KeyInfo k)
+    {
         int col = Math.Clamp(k.Led / 6, 0, 13);
         int pick = Math.Clamp(col + rng.Next(-1, 2), 0, 13);
         Growth[pick] = Math.Min(Growth[pick] + 1, 5 * 24);
@@ -81,7 +95,9 @@ public sealed class Garden
         if (flies.Count > 18) flies.RemoveAt(0);
     }
 
-    public (double r, double g, double b)[] Render(double now)
+    public (double r, double g, double b)[] Render(double now) { lock (flies) return RenderNow(now); }
+
+    (double r, double g, double b)[] RenderNow(double now)
     {
         var res = new (double r, double g, double b)[KbLayout.LedCount];
         double t = Now;
@@ -138,20 +154,30 @@ public sealed class AlertHub : NativeWindow, IDisposable
 
     public static readonly List<(double start, double r, double g, double b)> Active = new();
     static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+    public static bool Busy { get { lock (Active) { Active.RemoveAll(a => Now - a.start > 2.6); return Active.Count > 0; } } }
 
     readonly uint shellMsg;
     public Func<AlertsCfg> Config = () => new AlertsCfg();
     public event Action<string, string>? Raised;   // (title, colour)
     readonly System.Threading.Timer poll;
     DateTime cpuHighSince = DateTime.MinValue, lastBattery = DateTime.MinValue, lastFlash = DateTime.MinValue;
-    PerformanceCounter? cpu;
+    long cpuIdle, cpuTotal;
+
+    /// <summary>CPU load in percent since the last call.</summary>
+    double CpuLoad()
+    {
+        if (!Native.GetSystemTimes(out long idle, out long kernel, out long user)) return 0;
+        long total = kernel + user, di = idle - cpuIdle, dt = total - cpuTotal;
+        bool firstTime = cpuTotal == 0;
+        cpuIdle = idle; cpuTotal = total;
+        return firstTime || dt <= 0 ? 0 : 100.0 * (dt - di) / dt;
+    }
 
     public AlertHub()
     {
         CreateHandle(new CreateParams());
         shellMsg = RegisterWindowMessage("SHELLHOOK");
         RegisterShellHookWindow(Handle);
-        try { cpu = new PerformanceCounter("Processor", "% Processor Time", "_Total"); cpu.NextValue(); } catch { cpu = null; }
         poll = new System.Threading.Timer(_ => Poll(), null, 5000, 5000);
     }
 
@@ -168,7 +194,7 @@ public sealed class AlertHub : NativeWindow, IDisposable
                     if (name != "inputfx")
                     {
                         lastFlash = DateTime.UtcNow;
-                        var rule = cfg.Apps.FirstOrDefault(a => name.Contains(a.App, StringComparison.OrdinalIgnoreCase));
+                        var rule = cfg.Apps.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.App) && name.Contains(a.App.Trim(), StringComparison.OrdinalIgnoreCase));
                         Trigger($"{name} needs you", rule?.Color ?? "#FFFFFF");
                     }
                 }
@@ -188,9 +214,9 @@ public sealed class AlertHub : NativeWindow, IDisposable
                 var ps = SystemInformation.PowerStatus;
                 if (ps.PowerLineStatus == PowerLineStatus.Offline && ps.BatteryLifePercent < 0.15 && (DateTime.UtcNow - lastBattery).TotalMinutes > 5) { lastBattery = DateTime.UtcNow; Trigger("Battery low", "#FF3030"); }
             }
-            if (cfg.Cpu && cpu != null)
+            if (cfg.Cpu)
             {
-                float v = cpu.NextValue();
+                double v = CpuLoad();
                 if (v > 92) { if (cpuHighSince == DateTime.MinValue) cpuHighSince = DateTime.UtcNow; else if ((DateTime.UtcNow - cpuHighSince).TotalSeconds > 20) { cpuHighSince = DateTime.UtcNow.AddMinutes(2); Trigger("CPU is maxed out", "#FF8A00"); } }
                 else cpuHighSince = DateTime.MinValue;
             }
