@@ -5,9 +5,20 @@ namespace InputFX;
 /// <summary>Headless checks, run with: InputFX.exe --selftest. Writes selftest.txt next to the config.</summary>
 public static class SelfTest
 {
-    public static void Run()
+    /// <summary>All checks, or with <paramref name="only"/> just the named ones whose name contains it.</summary>
+    public static void Run(string? only = null)
     {
         var sb = new System.Text.StringBuilder(); var clock = System.Diagnostics.Stopwatch.StartNew();
+        if (only != null)
+        {
+            var some = Checks.Where(c => c.Item1.Contains(only, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (some.Count == 0) { sb.AppendLine("FAILED: no check is called " + only); Environment.ExitCode = 1; }
+            foreach (var (name, test) in some)
+                try { var t = clock.Elapsed; test(); sb.AppendLine($"check {name}: ok ({(clock.Elapsed - t).TotalSeconds:F1} s)"); }
+                catch (Exception e) { sb.AppendLine($"FAILED {name}: {e}"); Environment.ExitCode = 1; }
+            Directory.CreateDirectory(ConfigStore.Dir); File.WriteAllText(Path.Combine(ConfigStore.Dir, "selftest-some.txt"), sb.ToString());
+            return;
+        }
         try
         {
             // every game plays by itself on its own core

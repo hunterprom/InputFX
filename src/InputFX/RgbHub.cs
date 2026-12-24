@@ -85,6 +85,8 @@ public sealed class RgbHub : IDisposable
     }
 
     readonly Dictionary<string, OrgbDevice> orgb = new();
+    /// <summary>The mode each device had before InputFX took it over. Kept when the connection is lost: afterwards OpenRGB only reports our live mode.</summary>
+    readonly Dictionary<string, int> ownMode = new();
 
     // ---------------------------------------------------------------- OpenRGB on this PC
     public static string? FindOpenRgb()
@@ -281,7 +283,12 @@ public sealed class RgbHub : IDisposable
             Replace(d => !d.Id.StartsWith("orgb:"), net);
         }
         if (!cfg.OpenRgb) { if (client != null) LoseOpenRgb("off"); OpenRgbStatus = "off"; return; }
-        if (client != null) { if (all) LoadOpenRgb(client); return; }
+        if (client != null)
+        {
+            // no answer means the connection is no longer usable: drop it, and the loop connects again
+            if (all) try { LoadOpenRgb(client); } catch (Exception e) { LoseOpenRgb(e.Message); }
+            return;
+        }
         var c = new OpenRgbClient();
         try
         {
@@ -302,15 +309,13 @@ public sealed class RgbHub : IDisposable
     void LoadOpenRgb(OpenRgbClient c)
     {
         var list = new List<HubDevice>(); var seen = new Dictionary<string, int>();
-        var old = Devices.ToDictionary(d => d.Id);
-        var before = orgb.ToDictionary(k => k.Key, k => k.Value.ActiveMode);
         orgb.Clear();
         foreach (var o in c.GetDevices())
         {
             var id = "orgb:" + o.Name + (o.Serial.Length > 0 ? "|" + o.Serial : "");
             seen[id] = seen.GetValueOrDefault(id) + 1; if (seen[id] > 1) id += "#" + seen[id];
-            // on a reload the device already shows our live mode; remember what it had at first
-            if (old.TryGetValue(id, out var od) && od.Taken && before.TryGetValue(id, out int m) && m < o.Modes.Count) o.ActiveMode = m;
+            if (o.ActiveMode != o.LiveMode) ownMode[id] = o.ActiveMode;
+            else if (ownMode.TryGetValue(id, out int m) && m < o.Modes.Count) o.ActiveMode = m;
             orgb[id] = o;
             list.Add(FromOpenRgb(o, c, id, scene.Layout, cfg.MouseColors));
         }

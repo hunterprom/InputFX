@@ -70,7 +70,7 @@ Command-line options:
 - `--minimized` starts in the tray.
 - `--tab N` opens the settings window on tab N.
 - `--perf` measures the speed of effects, lights and checks, outside the visible screen, and writes `perf.txt` next to the settings.
-- `--selftest` runs headless checks (games, burst styles, mouse pulse shapes, audio, device scan, remaps, calibration, and RGB sync against a simulated OpenRGB server and WLED strip) and writes `selftest.txt` next to the settings.
+- `--selftest` runs headless checks (games, burst styles, mouse pulse shapes, audio, device scan, remaps, calibration, and RGB sync against a simulated OpenRGB server and WLED strip) and writes `selftest.txt` next to the settings. Add part of a name to run only those checks, for example `--selftest calibration`.
 
 ## Build from source
 

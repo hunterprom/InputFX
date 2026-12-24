@@ -40,18 +40,20 @@ public sealed class OpenRgbClient : IDisposable
     NetworkStream net = null!;
     uint version;
     public bool DevicesChanged { get; private set; }
+    /// <summary>How long OpenRGB may take to answer. Only the self-test changes it.</summary>
+    internal static int AnswerMs = 5000;
 
     public void Connect(string host, int port)
     {
         if (!tcp.ConnectAsync(host, port).Wait(1500)) throw new IOException("OpenRGB does not answer");
         tcp.NoDelay = true;
-        net = tcp.GetStream(); net.ReadTimeout = 5000; net.WriteTimeout = 3000;
+        net = tcp.GetStream(); net.ReadTimeout = AnswerMs; net.WriteTimeout = 3000;
         Send(0, ClientName, Encoding.UTF8.GetBytes("InputFX\0"));
         Send(0, Version, U32(MyVersion));
         net.ReadTimeout = 1500;
         try { version = Math.Min(MyVersion, BinaryPrimitives.ReadUInt32LittleEndian(Wait(Version))); }
         catch (IOException) { throw new IOException("This OpenRGB is too old. Please update it."); }
-        net.ReadTimeout = 5000;
+        net.ReadTimeout = AnswerMs;
     }
 
     static byte[] U32(uint v) { var b = new byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(b, v); return b; }

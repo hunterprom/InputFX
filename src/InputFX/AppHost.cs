@@ -13,7 +13,7 @@ public static class Program
     [STAThread]
     public static void Main(string[] args)
     {
-        if (args.Contains("--selftest")) { SelfTest.Run(); return; }
+        if (args.Contains("--selftest")) { SelfTest.Run(args.SkipWhile(a => a != "--selftest").Skip(1).FirstOrDefault()); return; }
         if (args.Contains("--fxshow")) { Perf.Show(); return; }
         if (args.Contains("--perf")) { Perf.Run(args.SkipWhile(x => x != "--perf").Skip(1).FirstOrDefault()); return; }
         if (args.Contains("--mouse-restore")) { var res = MouseLive.RestoreNow(ConfigStore.Load().LastMouseVariant); Log.Write("mouse-restore: " + res); return; }

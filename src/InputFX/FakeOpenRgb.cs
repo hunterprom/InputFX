@@ -8,13 +8,13 @@ namespace InputFX;
 /// <summary>Self-test only: a tiny OpenRGB server and WLED strip on this PC, to check the whole sync path without hardware.</summary>
 static class FakeOpenRgb
 {
-    static byte[] Device(string name, int type, string location, string[] leds, bool direct, int max = 0)
+    static byte[] Device(string name, int type, string location, string[] leds, bool direct, int max = 0, int active = 0)
     {
         var ms = new MemoryStream(); var w = new BinaryWriter(ms);
         void S(string s) { var b = Encoding.UTF8.GetBytes(s + "\0"); w.Write((ushort)b.Length); w.Write(b); }
         w.Write(0); w.Write(type); S(name); S("Vendor"); S("desc"); S("1.0"); S(""); S(location);
-        var modes = direct ? new[] { "Rainbow", "Direct" } : new[] { "Rainbow" };
-        w.Write((ushort)modes.Length); w.Write(0);
+        var modes = direct ? new[] { "Rainbow", "Direct", "Reactive" } : new[] { "Rainbow" };
+        w.Write((ushort)modes.Length); w.Write(active);
         foreach (var m in modes)
         {
             S(m); w.Write(7); w.Write(m == "Direct" ? 32 : 1); w.Write(0); w.Write(5); w.Write(0); w.Write(100); w.Write(0); w.Write(0);
@@ -28,12 +28,20 @@ static class FakeOpenRgb
 
     public static void Run()
     {
-        var devs = new List<byte[]>
+        int usual = OpenRgbClient.AnswerMs; OpenRgbClient.AnswerMs = 1500;
+        try { Check(); } finally { OpenRgbClient.AnswerMs = usual; }
+    }
+
+    static void Check()
+    {
+        // like the real one, it tells which mode a device is in right now
+        var active = new[] { 2, 0, 0, 0 }; int silent = 0;
+        var devs = new List<Func<byte[]>>
         {
-            Device("Test keyboard", 5, "HID: test", new[] { "Key: Q", "Key: A", "Key: Escape" }, true),
-            Device("Test strip", 4, "", Enumerable.Range(0, 10).Select(i => "LED " + i).ToArray(), true, 60),
-            Device("Saves by itself", 2, "", new[] { "LED" }, false),
-            Device("Own keyboard", 5, @"HID: \\?\hid#VID_258A&PID_019D&MI_01", new[] { "Key: A" }, true),
+            () => Device("Test keyboard", 5, "HID: test", new[] { "Key: Q", "Key: A", "Key: Escape" }, true, 0, active[0]),
+            () => Device("Test strip", 4, "", Enumerable.Range(0, 10).Select(i => "LED " + i).ToArray(), true, 60, active[1]),
+            () => Device("Saves by itself", 2, "", new[] { "LED" }, false),
+            () => Device("Own keyboard", 5, @"HID: \\?\hid#VID_258A&PID_019D&MI_01", new[] { "Key: A" }, true),
         };
         var got = new System.Collections.Concurrent.ConcurrentQueue<(int dev, uint id, byte[] body)>();
         var srv = new TcpListener(IPAddress.Loopback, 0); srv.Start();
@@ -50,15 +58,16 @@ static class FakeOpenRgb
                     {
                         try
                         {
-                            var n = c.GetStream(); var h = new byte[16];
+                            var n = c.GetStream(); var h = new byte[16]; bool told = false;
                             void Reply(int dev, uint id, byte[] body) { var p = new byte[16 + body.Length]; "ORGB"u8.CopyTo(p); BitConverter.GetBytes(dev).CopyTo(p, 4); BitConverter.GetBytes(id).CopyTo(p, 8); BitConverter.GetBytes(body.Length).CopyTo(p, 12); body.CopyTo(p, 16); n.Write(p); }
                             while (true)
                             {
                                 n.ReadExactly(h); int dev = BitConverter.ToInt32(h, 4); uint id = BitConverter.ToUInt32(h, 8); var b = new byte[BitConverter.ToInt32(h, 12)]; n.ReadExactly(b);
                                 if (id == 40) Reply(0, 40, BitConverter.GetBytes(5));
-                                else if (id == 0) { Reply(0, 100, Array.Empty<byte>()); Reply(0, 0, BitConverter.GetBytes(devs.Count)); }
-                                else if (id == 1) Reply(dev, 1, devs[dev]);
-                                else got.Enqueue((dev, id, b));
+                                else if (id == 0 && Interlocked.CompareExchange(ref silent, 0, 1) == 1) { } // busy: this question is never answered
+                                else if (id == 0) { if (!told) { told = true; Reply(0, 100, Array.Empty<byte>()); } Reply(0, 0, BitConverter.GetBytes(devs.Count)); }
+                                else if (id == 1) Reply(dev, 1, devs[dev]());
+                                else { if (id == 1101) active[dev] = BitConverter.ToInt32(b, 4); got.Enqueue((dev, id, b)); }
                             }
                         }
                         catch { }
@@ -105,8 +114,16 @@ static class FakeOpenRgb
         Wait(() => clients >= 2 && hub.Devices.Count == 5, "reconnect");
         got.Clear();
         Wait(() => got.Any(g => g.dev == 0 && g.id == 1050), "colours after the reconnect");
+        // OpenRGB is too busy to answer while the list is refreshed: connect again, with everything back
+        int had = clients;
+        Thread.Sleep(800); // let the reload after connecting finish, so that the unanswered question is the one from Reconnect
+        silent = 1; hub.Reconnect();
+        Wait(() => silent == 0, "refresh asked");
+        Wait(() => clients > had && hub.Devices.Count == 5, "reconnect after a refresh without an answer");
+        got.Clear();
+        Wait(() => got.Any(g => g.dev == 0 && g.id == 1050), "colours after the failed refresh");
         got.Clear(); hub.Enable(false); Thread.Sleep(200);
-        if (!got.Any(g => g.dev == 0 && g.id == 1101 && BitConverter.ToInt32(g.body, 4) == 0)) throw new Exception("the device was not given back its own mode");
+        if (!got.Any(g => g.dev == 0 && g.id == 1101 && BitConverter.ToInt32(g.body, 4) == 2)) throw new Exception("the device was not given back its own mode");
         srv.Stop(); web.Stop();
     }
 }
