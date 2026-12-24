@@ -4,6 +4,32 @@ A small Windows tray app that makes your keyboard and mouse feel alive: particle
 
 InputFX has no account, no telemetry and never checks for updates. It only uses the network when you turn on **RGB sync**: then it talks to OpenRGB on your own PC and to the room lights you add on your own home network, never to the internet.
 
+## Download and install
+
+### [⬇ Download InputFX for Windows](https://github.com/hunterprom/InputFX/releases/latest/download/InputFX-Setup.exe)
+
+For Windows 10 and 11 (64-bit). Everything it needs is inside, so there is nothing else to install.
+
+1. **Open `InputFX-Setup.exe`** from your Downloads folder.
+2. **If Windows says "Windows protected your PC"**, press **More info**, then **Run anyway**. Windows shows this for every small app that has no paid signing certificate. Only continue if you downloaded it from this page.
+3. **Press Next, then Install.** You don't need to be an administrator.
+4. **Press Finish.** InputFX opens and shows what your keyboard and mouse can do. Next time, open it with the **InputFX icon on your desktop**.
+
+Closing the window doesn't stop InputFX: it keeps running as an icon near the clock, at the bottom right of the screen (press the small **^** arrow if you don't see it). Right-click the icon and choose **Quit InputFX** to stop it.
+
+**Try this first:** open the **Screen explosion** tab, pick a burst style, then press any key.
+
+<details>
+<summary><b>Update, uninstall, portable version, other RGB lights</b></summary>
+
+- **Update:** download the installer again and open it. Your settings stay. If you have version 1.1.2 or older open, quit it first.
+- **Uninstall:** Windows Settings → Apps → Installed apps → InputFX → Uninstall. It asks whether to delete your settings too.
+- **Without installing:** download [InputFX-Portable.zip](https://github.com/hunterprom/InputFX/releases/latest/download/InputFX-Portable.zip), unzip it and open `InputFX.exe`.
+- **Fans, graphics card, memory and other RGB lights:** these need the free program [OpenRGB](https://openrgb.org/). InputFX works without it. If you want it, open the **RGB sync** tab and press **Get OpenRGB**.
+- **Something doesn't work?** [Tell us here](https://github.com/hunterprom/InputFX/issues).
+
+</details>
+
 ![Screen explosion settings](docs/screenshots/screen-explosion.png)
 
 | Keyboard and mouse lighting | Games on the keyboard LEDs |
@@ -57,11 +83,7 @@ The auto clicker, turbo, key repeater and repeating macros switch off and refuse
 
 These built-in rules cannot be turned off. You can only add more programs to the list. InputFX does not and will not include aim assistance, recoil control, trigger bots, randomized "human-like" timing, anti-AFK tools or anything else that gives an unfair edge in online games.
 
-## Install
-
-1. Install the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (not needed for the self-contained download).
-2. Download the latest zip from [Releases](../../releases) and unzip it anywhere.
-3. Run `InputFX.exe`. It lives in the tray, bottom-right. The first run opens **My devices** so you can see what your keyboard and mouse support.
+## Settings and command line
 
 Settings are stored in `%APPDATA%\InputFX\config.json`, with a log in `inputfx.log` next to it.
 
@@ -83,6 +105,8 @@ dotnet build -c Release
 dotnet publish -c Release -o ..\..\dist --self-contained false
 ..\..\dist\InputFX.exe --selftest
 ```
+
+The installer is made and tested by [the build workflow](.github/workflows/build.yml) on every push. A tag such as `v1.2.0` that matches the version in `InputFX.csproj` publishes a release with it.
 
 Quit a running InputFX first, or the publish step can't replace the locked exe.
 
